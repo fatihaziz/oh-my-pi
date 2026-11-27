@@ -88,6 +88,7 @@ import {
 	type McpConnectionStatusEvent,
 } from "../mcp/startup-events";
 import { humanizePlanTitle, type PlanApprovalDetails, resolvePlanTitle } from "../plan-mode/approved-plan";
+import { extractApprovedTodo } from "../plan-mode/approved-todo";
 import {
 	isJudgmentBatchProgress,
 	JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL,
@@ -4641,7 +4642,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) {
 			return;
 		}
-		if (this.goalModeEnabled || this.goalModePaused) {
+		// A paused goal is inert and stays resumable after the plan.
+		if (this.goalModeEnabled) {
 			this.showWarning("Exit goal mode first.");
 			return;
 		}
@@ -5069,10 +5071,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		options: readonly PlanReviewOverlayChoice[],
 		dialogOptions?: {
 			helpText?: string;
-			/** Refine, offered while the plan has feedback. */
+			/** Refine with feedback from the editor or existing annotations. */
 			refine?: { id: string; label: string };
-			/** Save with the overlay's current plan text; the review stays open. */
-			onSave?: (content: string) => void;
+			/** Save with the overlay's current plan text; resolves the destination once written. */
+			onSave?: (content: string, signal: AbortSignal) => Promise<string | undefined>;
 			onExternalEditor?: () => void;
 			onPlanEdited?: (content: string) => void;
 			onFeedbackChange?: (feedback: string) => void;
@@ -5090,10 +5092,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
 		let settled = false;
 		let picked: string | undefined;
+		// This review's picker write, if any: a new review's finish can never abort it.
+		let saveController: AbortController | undefined;
 		const finish = (choice: string | undefined): void => {
 			if (settled) return;
 			settled = true;
 			picked = choice;
+			// A picker still open belongs to this review: abort its write before the
+			// choice resolves, so a losing save cannot write or report later.
+			const controller = saveController;
+			saveController = undefined;
+			controller?.abort();
 			if (this.#planReviewOwner === owner) {
 				this.#planReviewCancel = undefined;
 				this.#planReviewPick = undefined;
@@ -5106,6 +5115,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planReviewPick = choice => model.selectOption(choice);
 		const onClose = dialogOptions?.onClose;
 		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
+		const saveRequest = dialogOptions?.onSave;
 		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
 		const model = new PlanReviewModel(
 			planContent,
@@ -5125,7 +5135,35 @@ export class InteractiveMode implements InteractiveModeContext {
 			{
 				onPick: choice => finish(choice),
 				onCancel: () => finish(undefined),
-				onSave: dialogOptions?.onSave,
+				onSave: saveRequest
+					? content => {
+							// One picker per review; remote-lost picks above already settled it.
+							if (settled || this.#planReviewOwner !== owner || saveController) return;
+							const controller = new AbortController();
+							saveController = controller;
+							// The callback may be arbitrary (an extension hook, a picker): a
+							// synchronous throw must land in the same rejection path.
+							void Promise.try(() => saveRequest(content, controller.signal)).then(
+								destination => {
+									if (saveController === controller) saveController = undefined;
+									// A destination is a completed write; finish only while this
+									// review still owns the screen, so a stale save cannot close a newer review.
+									if (destination !== undefined && !settled && this.#planReviewOwner === owner) {
+										finish("save");
+									}
+								},
+								error => {
+									if (saveController === controller) saveController = undefined;
+									// The rejection came from this review settling; the picker is gone.
+									if (controller.signal.aborted) return;
+									if (this.#planReviewOwner !== owner) return;
+									this.showError(
+										`Failed to save plan: ${error instanceof Error ? error.message : String(error)}`,
+									);
+								},
+							);
+						}
+					: undefined,
 				onCopyPlan: content => void this.#copyPlanToClipboard(content),
 				onExternalEditor: dialogOptions?.onExternalEditor,
 				onAnnotationExternalEditor: (draft, commit) => void this.#openPlanAnnotationInExternalEditor(draft, commit),
@@ -5348,7 +5386,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #promptPlanSavePath(planContent: string, title: string): Promise<string | undefined> {
+	async #promptPlanSavePath(
+		planContent: string,
+		title: string,
+		cwd: string,
+		saveSignal: AbortSignal,
+	): Promise<string | undefined> {
+		if (saveSignal.aborted) return undefined;
 		let suggestedPath = planSaveFileName(title);
 		const suggested = signal(suggestedPath);
 		const excerpt = planSaveTitleExcerpt(planContent);
@@ -5356,7 +5400,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			void this.session
 				.generateTitle(excerpt, PLAN_FILENAME_SYSTEM_PROMPT)
 				.then(generatedTitle => {
-					if (!generatedTitle) return;
+					// A late suggestion updates only the hint: entered or accepted text stays.
+					if (!generatedTitle || saveSignal.aborted) return;
 					suggestedPath = planSaveFileName(generatedTitle);
 					suggested.set(suggestedPath);
 				})
@@ -5368,55 +5413,76 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const { promise, resolve } = Promise.withResolvers<PlanSaveOverlayResult | undefined>();
 		let result: PlanSaveOverlayResult | undefined;
+		const review = this.#planReviewOverlayHandle;
+		const close = () => handle.close();
 		const handle = showSheet(
 			this.shell,
 			PLAN_SAVE_SHEET,
 			() =>
 				jsx(PlanSave, {
 					suggestedPath: suggested,
+					onSave: (path: string) => this.#savePlan(planContent, path, cwd, saveSignal),
 					onDone: (value: PlanSaveOverlayResult | undefined) => {
 						result = value;
-						handle.close();
+						close();
 					},
 				}),
-			{ onClose: () => resolve(result) },
+			{
+				focus: root => root.children().find(child => child.kind === "input") ?? root,
+				onClose: () => resolve(result),
+			},
 		);
-		return (await promise)?.path;
+		saveSignal.addEventListener("abort", close, { once: true });
+		if (saveSignal.aborted) close();
+		try {
+			return (await promise)?.path;
+		} finally {
+			saveSignal.removeEventListener("abort", close);
+			if (review && review === this.#planReviewOverlayHandle && !review.closed)
+				this.shell.focus(sheetScreen(this.shell, review));
+		}
 	}
 
 	/**
-	 * The plan review's Save: write `planContent` to `presetPath`, or to a path the
-	 * operator picks (prefilled), and report it. The review stays open: its focus
-	 * comes back after the path prompt.
+	 * Write `planContent` to `selectedPath` under the originating `cwd`, resolving
+	 * the destination only after the write. A local save (`signal`) never
+	 * overwrites: an existing file or folder is an error the picker shows inline.
+	 * A remote save keeps its copy semantics and reports through the status line.
 	 */
-	async #savePlan(planContent: string, title: string, presetPath?: string): Promise<void> {
-		let selectedPath = presetPath;
-		if (selectedPath === undefined) {
-			try {
-				selectedPath = await this.#promptPlanSavePath(planContent, title);
-			} finally {
-				const review = this.#planReviewOverlayHandle;
-				if (review && !review.closed) this.shell.focus(sheetScreen(this.shell, review));
-			}
-		}
-		if (!selectedPath) return;
-
+	async #savePlan(planContent: string, selectedPath: string, cwd: string, signal?: AbortSignal): Promise<string> {
 		let destination: string;
 		try {
-			destination = resolveToCwd(selectedPath, this.sessionManager.getCwd());
+			destination = resolveToCwd(selectedPath, cwd);
 		} catch (error) {
-			this.showError(`Invalid plan save path: ${error instanceof Error ? error.message : String(error)}`);
-			return;
+			throw new Error(`Invalid plan save path: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (signal) {
+			signal.throwIfAborted();
+			try {
+				await fs.mkdir(path.dirname(destination), { recursive: true });
+				signal.throwIfAborted();
+				await fs.writeFile(destination, planContent, { flag: "wx" });
+			} catch (error) {
+				if (signal.aborted) throw error;
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "EEXIST" || code === "EISDIR") {
+					throw new Error(`A file or folder already exists at ${destination}. Choose a different path.`);
+				}
+				throw new Error(
+					`Failed to save plan to ${destination}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			return destination;
 		}
 		try {
 			await Bun.write(destination, planContent);
 		} catch (error) {
-			this.showError(
+			throw new Error(
 				`Failed to save plan to ${shortenPath(destination)}: ${error instanceof Error ? error.message : String(error)}`,
 			);
-			return;
 		}
 		this.showStatus(`Saved plan to ${shortenPath(destination)}`);
+		return destination;
 	}
 
 	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
@@ -5505,10 +5571,79 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
+		const checklist = extractApprovedTodo(planContent);
+		if (!checklist) {
+			this.showError("Plan execution requires a non-empty final ## Todo (or ## Tasks) list.");
+			return false;
+		}
+		const goalDisabled = "Goal mode is disabled (goal.enabled).";
+		if (!cfgGoalEnabled.get(this.session.settings)) {
+			this.showError(`${goalDisabled} Plan execution was not dispatched.`);
+			return false;
+		}
 		const previousPresentation = this.#planModePreviousToolPresentation ?? {
 			enabled: this.session.getEnabledToolNames().filter(name => !isMCPToolName(name)),
 			mounted: this.session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
 			registered: this.session.getAllToolNames(),
+		};
+		let executionTools = previousPresentation.enabled.includes("read")
+			? previousPresentation.enabled
+			: [...previousPresentation.enabled, "read"];
+		let executionToolsRestored = false;
+		const restoreExecutionTools = async (): Promise<void> => {
+			if (executionToolsRestored) return;
+			await this.session.restoreNonMCPToolPresentation(
+				executionTools,
+				previousPresentation.mounted,
+				previousPresentation.registered,
+			);
+			executionToolsRestored = true;
+		};
+		const getUnfinishedGoal = (): GoalModeState | undefined => {
+			const state = this.session.getGoalModeState();
+			const status = state?.goal.status;
+			return status === "active" || status === "paused" || status === "budget-limited" ? state : undefined;
+		};
+		let modeChangeRecorded = false;
+		const recordApprovedModeChange = (cancelled = false): void => {
+			if (modeChangeRecorded) return;
+			const previousGoal = cancelled ? getUnfinishedGoal() : undefined;
+			const approvedPlanFilePath = options.planFilePath;
+			// Keep the old goal resumable after plan exit recorded mode "none".
+			if (previousGoal) {
+				this.sessionManager.appendModeChange(previousGoal.enabled ? "goal" : "goal_paused", {
+					approvedPlanFilePath,
+					goal: previousGoal.goal,
+				});
+			} else {
+				this.sessionManager.appendModeChange("none", { approvedPlanFilePath });
+			}
+			modeChangeRecorded = true;
+		};
+		const dropPreviousGoal = async (): Promise<void> => {
+			if (!getUnfinishedGoal()) return;
+			await this.session.goalRuntime.dropGoal();
+			await this.#exitGoalMode({ silent: true, reason: "dropped" });
+		};
+		let goalActivated = false;
+		const activatePlanGoal = async (): Promise<void> => {
+			if (goalActivated) return;
+			if (!cfgGoalEnabled.get(this.session.settings)) throw new Error(goalDisabled);
+			if (options.preserveContext) await dropPreviousGoal();
+			await this.#enterGoalMode({ objective: checklist.objective, silent: true });
+			const goal = this.session.getGoalModeState();
+			if (!this.goalModeEnabled || !goal?.enabled || goal.goal.objective !== checklist.objective)
+				throw new Error("Native goal activation did not establish the approved checklist.");
+			const previousTodos = structuredClone(this.session.getTodoPhases());
+			try {
+				this.session.commitTodoPhases(checklist.phases);
+			} catch (error) {
+				this.session.setTodoPhases(previousTodos);
+				await this.session.goalRuntime.dropGoal();
+				await this.#exitGoalMode({ silent: true, reason: "dropped" });
+				throw error;
+			}
+			goalActivated = true;
 		};
 
 		// Mark the pending abort caused by the plan-mode → compaction transition as
@@ -5522,15 +5657,30 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		let compactOutcome: CompactionOutcome | undefined;
 		try {
-			await this.#exitPlanMode({
-				silent: true,
-				paused: false,
-				deferModelRestore: options.compactBeforeExecute === true,
-			});
+			if (options.preserveContext) {
+				await this.#exitPlanMode({
+					silent: true,
+					paused: false,
+					deferModelRestore: options.compactBeforeExecute === true,
+				});
+			}
 
 			if (!options.preserveContext) {
+				const oldSessionId = this.sessionManager.getSessionId();
 				const oldLocalRoot = this.#resolveLocalRoot();
-				await this.handleClearCommand();
+				await this.handleClearCommand(async () => {
+					if (!cfgGoalEnabled.get(this.session.settings)) throw new Error(goalDisabled);
+					await this.#exitPlanMode({ silent: true, paused: false });
+					// Do not restore a goal tool that only the old goal mode had enabled.
+					if (this.#goalToolAddedByMode && getUnfinishedGoal()) {
+						executionTools = executionTools.filter(name => name !== "goal");
+					}
+					// Journal the drop only after /clear passes its veto, before it changes sessions.
+					await dropPreviousGoal();
+				});
+				if (this.sessionManager.getSessionId() === oldSessionId) {
+					throw new Error("Could not start a fresh session.");
+				}
 				const newLocalRoot = this.#resolveLocalRoot();
 				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
@@ -5565,10 +5715,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
+					async outcome => {
+						await restoreExecutionTools();
+						this.session.setPlanReferencePath(options.planFilePath);
+						recordApprovedModeChange(outcome === "cancelled");
+						await this.#applyDeferredPlanModelTransition(outcome, options.executionModel);
+						if (outcome !== "cancelled") await activatePlanGoal();
+					},
 					{ internalGuidance: compactionPrompt, readerModel },
 				);
 			}
+		} catch (error) {
+			this.showError(`Plan execution was not dispatched: ${error instanceof Error ? error.message : String(error)}`);
+			return false;
 		} finally {
 			// Unconditional clear. Idempotent: a no-op when the flag was never set
 			// (i.e., the !compactBeforeExecute branch), and a no-op when the flag
@@ -5579,16 +5738,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Restore the execution tool set, but force-enable `read` so the durable
 		// local:// plan remains available if the inline copy becomes unrecoverable.
-		const executionTools = previousPresentation.enabled.includes("read")
-			? previousPresentation.enabled
-			: [...previousPresentation.enabled, "read"];
-		await this.session.restoreNonMCPToolPresentation(
-			executionTools,
-			previousPresentation.mounted,
-			previousPresentation.registered,
-		);
+		await restoreExecutionTools();
 		this.session.setPlanReferencePath(options.planFilePath);
-		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
+		recordApprovedModeChange(compactOutcome === "cancelled");
 		try {
 			const autosaved = await autosaveApprovedPlan({
 				settings: this.session.settings,
@@ -5638,6 +5790,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 			return false;
 		}
+		try {
+			if (!goalActivated) await activatePlanGoal();
+		} catch (error) {
+			this.showError(`Plan execution was not dispatched: ${error instanceof Error ? error.message : String(error)}`);
+			return false;
+		}
 
 		// Approved plans land in a fresh (or compacted) session whose first user-visible
 		// turn is the synthetic plan-approved prompt — that path bypasses the
@@ -5657,6 +5815,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			planFilePath: options.planFilePath,
 			planContent,
 			contextPreserved: options.preserveContext === true,
+			tools: this.session.getEnabledToolNames(),
 		});
 		// Close the review overlay only now — after the async title write and plan
 		// prompt are prepared, immediately before the execution turn is queued. The
@@ -5720,7 +5879,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if (this.goalModeEnabled && !initialPrompt) {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
@@ -5754,8 +5913,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
 			return false;
 		}
+		if (this.goalModeEnabled) await this.#pauseGoalAction();
 		await this.#enterPlanMode();
-		if (!initialPrompt) return false;
+		if (!this.planModeEnabled || !initialPrompt) return false;
 		if (isKnownSkillCommand(this, initialPrompt)) {
 			await invokeSkillCommandFromText(this, initialPrompt, "steer", {
 				images: input?.images,
@@ -6556,17 +6716,22 @@ export class InteractiveMode implements InteractiveModeContext {
 				: undefined,
 		};
 		const reviewId = request.reviewId;
-		// Save writes the plan as it stands (in-overlay edits, else the file) and leaves the review open.
-		const savePlan = async (content: string | undefined, presetPath?: string): Promise<void> => {
+		// Local saves resolve against the cwd that opened the review, not a later one.
+		const reviewCwd = this.sessionManager.getCwd();
+		// The destination the local picker wrote, for the visible chat result.
+		let savedPlanPath: string | undefined;
+		// Remote Save writes the plan as it stands to its default name and leaves the review open.
+		const savePlan = async (content: string | undefined, presetPath: string): Promise<void> => {
 			try {
 				const latestPlanContent = content ?? editedContent ?? (await this.#readPlanFile(planFilePath));
 				if (latestPlanContent === null) {
 					this.showError(`Plan file not found at ${planFilePath}`);
 					return;
 				}
-				await this.#savePlan(latestPlanContent, details.title, presetPath);
+				await this.#savePlan(latestPlanContent, presetPath, reviewCwd);
 			} catch (error) {
-				this.showError(`Failed to save plan: ${error instanceof Error ? error.message : String(error)}`);
+				// #savePlan formats the exact remote notice (invalid path or write failure).
+				this.showError(error instanceof Error ? error.message : String(error));
 			}
 		};
 		this.#pendingPlanReview = {
@@ -6599,7 +6764,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			{
 				helpText,
 				refine: { id: "refine", label: "Refine plan" },
-				onSave: content => void savePlan(content),
+				onSave: async (content, signal) => {
+					// The picker writes; the review closes only once it resolves a destination.
+					const destination = await this.#promptPlanSavePath(content, details.title, reviewCwd, signal);
+					if (destination !== undefined) savedPlanPath = destination;
+					return destination;
+				},
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
@@ -6704,11 +6874,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		if (choice === "refine") {
-			// Offered locally only with feedback; a remote refine brings its own (non-blank).
 			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
+			// Blank feedback closes the review into the composer without submitting anything.
+			if (!refinement.trim()) {
+				closePlanReview();
+				return;
+			}
 			try {
 				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement });
+					// An annotated dispatch leaves the composer draft and attachments intact.
+					const input = this.startPendingSubmission({ text: refinement }, { preserveDraft: true });
 					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 					this.onInputCallback(input);
 				} else {
@@ -6719,6 +6894,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.showError(`Failed to refine plan: ${error instanceof Error ? error.message : String(error)}`);
 			}
 			closePlanReview();
+			return;
+		}
+		if (choice === "save") {
+			// The picker already wrote and resolved the destination; close this review
+			// (owner-guarded) before showing the result, and leave the session untouched.
+			closePlanReview();
+			if (savedPlanPath !== undefined) this.showStatus(`Saved plan to ${savedPlanPath}`, { dim: false });
 			return;
 		}
 		closePlanReview();
@@ -7857,10 +8039,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#hidePlanReview();
 	}
 
-	async handleClearCommand(): Promise<void> {
+	async handleClearCommand(beforeSwitch?: () => Promise<void>): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
 		await this.prepareSessionSwitch();
-		await this.#commandController.handleClearCommand();
+		await this.#commandController.handleClearCommand(beforeSwitch);
 	}
 
 	/**
@@ -8322,6 +8504,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	focusAsk(): boolean {
 		return this.#extensionUiController.focusAsk();
+	}
+
+	stopAskCountdown(): boolean {
+		return this.#extensionUiController.stopAskCountdown();
 	}
 
 	get isBtwFocused(): boolean {

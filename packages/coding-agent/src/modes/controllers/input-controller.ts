@@ -625,6 +625,7 @@ export class InputController {
 	#onGlobalKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		const km = this.ctx.keybindings;
+		if (km.matches(key, "app.ask.stopCountdown") && this.ctx.stopAskCountdown()) return true;
 		if (key.id === "ctrl+shift+d") {
 			void this.ctx.showDebugSelector();
 			return true;

@@ -1,5 +1,5 @@
 import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -64,6 +64,7 @@ interface PredictionSource {
 	leafId: string | null;
 	/** `provider/model` serving the request, for metrics. */
 	model: string;
+	modelOverride?: Model;
 }
 
 interface Prediction {
@@ -78,7 +79,10 @@ interface Prediction {
 	rank: number | undefined;
 }
 
-type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession" | "focusedAgentId" | "composer">;
+type PredictionContext = Pick<
+	InteractiveModeContext,
+	"settings" | "viewSession" | "focusedAgentId" | "composer" | "session"
+>;
 
 /**
  * Normalize a prediction reply to the single line the composer shows, or
@@ -168,8 +172,14 @@ export class ComposerPredictionController {
 		// Any draft, even whitespace, keeps the ghost hidden (it shows only over a prefix of the
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
-		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const activeModel = session.model;
+		if (!activeModel || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const roleModel = this.#ctx.session.resolveRoleModel("predict");
+		const modelOverride =
+			roleModel && (roleModel.provider !== activeModel.provider || roleModel.id !== activeModel.id)
+				? roleModel
+				: undefined;
+		const model = modelOverride ?? activeModel;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
@@ -180,6 +190,7 @@ export class ComposerPredictionController {
 			sessionId: session.sessionManager.getSessionId(),
 			leafId: session.sessionManager.getLeafId(),
 			model: `${model.provider}/${model.id}`,
+			modelOverride,
 		};
 		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
 	}
@@ -245,7 +256,11 @@ export class ComposerPredictionController {
 					skip: SKIP_REPLY,
 					choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
 				}),
-				maxTokens: source.session.ephemeralMaxTokensPreservesRequest() ? PREDICTION_MAX_TOKENS : undefined,
+				maxTokens:
+					!source.modelOverride && source.session.ephemeralMaxTokensPreservesRequest()
+						? PREDICTION_MAX_TOKENS
+						: undefined,
+				model: source.modelOverride,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => this.#recordUsage(source, message),

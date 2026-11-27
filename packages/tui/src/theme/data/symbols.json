@@ -475,7 +475,7 @@
 			"lang.typescript": "",
 			"lang.javascript": "",
 			"lang.python": "",
-			"lang.rust": "",
+			"lang.rust": "🦀",
 			"lang.go": "",
 			"lang.java": "",
 			"lang.c": "",
@@ -988,6 +988,7 @@
 	"languageBrandColors": {
 		"javascript": "#f7df1e",
 		"python": "#3776ab",
+		"rust": "#dea584",
 		"ruby": "#cc342d",
 		"julia": "#9558b2"
 	}

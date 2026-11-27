@@ -80,6 +80,8 @@ function createContext() {
 	const handleBtwFollowUpKey = vi.fn(() => true);
 	const hasActiveBtw = vi.fn(() => false);
 	const handlesBtwBranchKey = vi.fn(() => false);
+	const stopAskCountdown = vi.fn(() => false);
+	const focusAsk = vi.fn(() => true);
 	const isGuidedGoalInterviewActive = vi.fn(() => false);
 	const ctx = {
 		composer: editor,
@@ -157,6 +159,8 @@ function createContext() {
 		showError,
 		showStatus: vi.fn(),
 		isGuidedGoalInterviewActive,
+		stopAskCountdown,
+		focusAsk,
 		sessionManager: { getSessionId: () => "session", getLeafId: () => null },
 	} as unknown as InteractiveModeContext;
 
@@ -197,6 +201,8 @@ function createContext() {
 			insertAtom,
 			shellPaste,
 			writeRaw,
+			stopAskCountdown,
+			focusAsk,
 		},
 	};
 }
@@ -414,6 +420,27 @@ describe("InputController keybinding setup", () => {
 		expect(editor.pendingImages).toEqual([image]);
 		expect(editor.pendingImageLinks).toEqual(["local://draft.png"]);
 		expect(editor.text()).toBe("draft with image");
+	});
+
+	it("F8 stops a timed ask without touching the draft or changing focus", () => {
+		const { ctx, press, setFocused, editor, spies } = createContext();
+		const promptField = fakeNode("input");
+		editor.setText("half-typed draft");
+		spies.stopAskCountdown.mockReturnValue(true);
+		new InputController(ctx).setupKeyHandlers();
+		setFocused(promptField);
+		expect(press("f8")).toBe("global");
+		expect(spies.stopAskCountdown).toHaveBeenCalledTimes(1);
+		expect(spies.focusAsk).not.toHaveBeenCalled();
+		expect(ctx.shell.focused()).toBe(promptField);
+		expect(editor.text()).toBe("half-typed draft");
+	});
+
+	it("lets F8 through when no ask countdown is running", () => {
+		const { ctx, press, spies } = createContext();
+		new InputController(ctx).setupKeyHandlers();
+		expect(press("f8")).toBe("unhandled");
+		expect(spies.stopAskCountdown).toHaveBeenCalledTimes(1);
 	});
 
 	it("routes b to branch a branchable /btw panel", () => {

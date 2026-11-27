@@ -213,13 +213,14 @@ describe("sheets Tern draws", () => {
 
 	it("asks for the plan path in a small bottom sheet whose field takes the keys", async () => {
 		await using ui = await nativeShell(mode.shell);
-		const results: ({ path: string } | undefined)[] = [];
+		const saved = Promise.withResolvers<{ path: string } | undefined>();
 		const closed = await overDraft(ui, () => {
 			const handle = showSheet(mode.shell, PLAN_SAVE_SHEET, () =>
 				PlanSave({
 					suggestedPath: signal("plans/suggested.md"),
+					onSave: async path => path,
 					onDone: result => {
-						results.push(result);
+						saved.resolve(result);
 						handle.close();
 					},
 				}),
@@ -241,7 +242,7 @@ describe("sheets Tern draws", () => {
 		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, len: 0, text: "notes/plan.md", cursor: 13 });
 		expect(ui.node("input").p.text).toBe("notes/plan.md");
 		ui.type(ENTER);
-		expect(results).toEqual([{ path: "notes/plan.md" }]);
+		expect(await saved.promise).toEqual({ path: "notes/plan.md" });
 		closed();
 	});
 

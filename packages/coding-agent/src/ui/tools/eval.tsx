@@ -99,12 +99,12 @@ const STATUS_PREVIEW_LINES = 10;
 const STATUS_PREVIEW_FOLDED = 3;
 
 function cellLanguage(value: string | undefined): EvalLanguage {
-	return value === "js" ? "js" : "python";
+	return value === "js" || value === "rust" ? value : "python";
 }
 
 /** The highlighter's name of a cell language. */
-export function highlightLanguage(language: EvalLanguage | undefined): "python" | "javascript" {
-	return language === "js" ? "javascript" : "python";
+export function highlightLanguage(language: EvalLanguage | undefined): "python" | "javascript" | "rust" {
+	return language === "js" ? "javascript" : language === "rust" ? "rust" : "python";
 }
 
 /** The call's cells, source reflowed for display. */

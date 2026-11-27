@@ -29,6 +29,7 @@ export type {
 	ExtensionWidgetContent,
 	MessageRenderer,
 } from "./render-types";
+import type { TaskModelRequirements } from "../../task/task-details";
 export {
 	type MessageRenderOptions,
 	type AssistantThinkingRenderContext,
@@ -105,7 +106,7 @@ import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteT
 import type { GlobToolDetails } from "../../tools/details/glob";
 import type { GrepToolDetails } from "../../tools/details/grep";
 import type { ReadToolDetails } from "../../tools/details/read";
-import type { TodoPhase } from "../../tools/details/todo";
+import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
 import type { BashToolDetails } from "../../tools/details/bash";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
@@ -1262,8 +1263,26 @@ export interface BeforeSubagentSpawnEvent {
 	modelRole?: string;
 	/** Expanded model patterns core would spawn with, in attempt order. */
 	patterns: string[];
+	/** Exact model and effort requested for this standalone spawn, if supplied. */
+	requestedModel?: string;
 	/** Stable per-spawn key for deterministic selection, when the caller supplies one. */
 	spawnKey?: string;
+	readonly spawnLabel?: string;
+	/** Final resolved child input, absent when an old persisted session cannot supply it. */
+	readonly assignment?: string;
+	readonly context?: string;
+	/** Native child identity, stable through dispatch. */
+	readonly dispatchId?: string;
+	readonly parentToolCallId?: string;
+	readonly index?: number;
+	readonly requirements?: Readonly<TaskModelRequirements>;
+	readonly effort?: "lo" | "med" | "hi";
+	readonly solutionSpace?: string;
+	readonly standalone?: boolean;
+	readonly prepared?: boolean;
+	/** Reauthorization of a persisted standalone worker, never a new model choice. */
+	readonly revival?: boolean;
+	readonly automaticSelection?: boolean;
 }
 
 export type {
@@ -1486,7 +1505,8 @@ export interface ToolApprovalResolvedEvent {
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
 /**
  * A choice of the interactive plan review, delivered in order by `plan_review_requested`. The overlay
- * shows `refine` only while the plan has comments; it is always answerable with feedback.
+ * always offers `refine`; without annotations the local pick returns to the chat composer instead of
+ * sending, while `refine` remains answerable with feedback.
  */
 export interface PlanReviewOption {
 	id: PlanReviewChoice;
@@ -1529,6 +1549,13 @@ export interface PlanReviewResolvedEvent {
 	sessionId: string;
 	choice: PlanReviewChoice | undefined;
 	by: "local" | "extension";
+}
+
+/** A new todo snapshot is visible in the session journal. Seeds and manual edits have no tool operation. */
+export interface TodoCommittedEvent {
+	type: "todo_committed";
+	entryId: string;
+	op?: TodoOperation;
 }
 
 /**
@@ -1642,6 +1669,7 @@ interface ToolResultEventBase extends ToolEventIdentity {
 	input: Record<string, unknown>;
 	content: (TextContent | ImageContent)[];
 	isError: boolean;
+	readonly programmatic?: boolean;
 }
 
 export interface BashToolResultEvent extends ToolResultEventBase {
@@ -1753,6 +1781,7 @@ export type ExtensionEvent =
 	| RetryFallbackSucceededEvent
 	| TtsrTriggeredEvent
 	| TodoReminderEvent
+	| TodoCommittedEvent
 	| GoalUpdatedEvent
 	| CredentialDisabledEvent
 	| McpNotificationEvent
@@ -1834,6 +1863,10 @@ export interface BeforeSubagentSpawnEventResult {
 	reason?: string;
 	/** Human-readable routing explanation surfaced with the resolved model. */
 	note?: string;
+	/** Recheck a standalone explicit selection immediately before every model request. */
+	assertAuthorization?: () => void;
+	/** Enforce this automatic standalone selection exactly on every provider dispatch. */
+	enforceExactModel?: boolean;
 }
 
 export type {
@@ -2011,6 +2044,7 @@ export interface ExtensionAPI {
 	on(event: "retry_fallback_succeeded", handler: ExtensionHandler<RetryFallbackSucceededEvent>): void;
 	on(event: "ttsr_triggered", handler: ExtensionHandler<TtsrTriggeredEvent>): void;
 	on(event: "todo_reminder", handler: ExtensionHandler<TodoReminderEvent>): void;
+	on(event: "todo_committed", handler: ExtensionHandler<TodoCommittedEvent>): void;
 	on(event: "goal_updated", handler: ExtensionHandler<GoalUpdatedEvent>): void;
 	on(event: "credential_disabled", handler: ExtensionHandler<CredentialDisabledEvent>): void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;

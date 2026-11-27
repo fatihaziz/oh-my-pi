@@ -14,7 +14,7 @@
  * same column in a scrolling box ({@link AskDialogModel} is what it reads).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, effect, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
@@ -30,6 +30,7 @@ import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../../uti
 import "../../styles/panels/ask-dialog";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { actionKbd } from "../../keys/hints";
 import { ActionButton } from "./common";
 
 /** Label of the free-text row in the terminal. */
@@ -217,6 +218,7 @@ export class AskDialogModel {
 	scrollOffset = 0;
 	/** Seconds left on the countdown, if any. */
 	remaining: number | undefined;
+	readonly countdownActive = signal(false);
 	closed = false;
 	#promptActive = false;
 	#timeoutExpired = false;
@@ -238,7 +240,10 @@ export class AskDialogModel {
 			cursor: clamp(question.recommended ?? 0, 0, Math.max(0, question.options.length - 1)),
 			timedOut: false,
 		}));
-		if (options.timeout && options.timeout > 0) this.remaining = Math.ceil(options.timeout / 1000);
+		if (options.timeout && options.timeout > 0) {
+			this.remaining = Math.ceil(options.timeout / 1000);
+			this.countdownActive.set(true);
+		}
 	}
 
 	touch(): void {
@@ -296,7 +301,16 @@ export class AskDialogModel {
 
 	/** Restart the countdown (any input). */
 	resetCountdown(): void {
-		if (this.options.timeout && this.options.timeout > 0) this.remaining = Math.ceil(this.options.timeout / 1000);
+		if (this.countdownActive.peek()) this.remaining = Math.ceil(this.options.timeout! / 1000);
+	}
+
+	stopCountdown(): boolean {
+		if (this.closed || !this.countdownActive.peek()) return false;
+		this.countdownActive.set(false);
+		this.remaining = undefined;
+		this.#timeoutExpired = false;
+		this.touch();
+		return true;
 	}
 
 	/** One countdown second passed. */
@@ -361,6 +375,7 @@ export class AskDialogModel {
 
 	/** Keys over the stacked questions; true when the key was the dialog's. */
 	key(id: string, text: string | undefined): boolean {
+		if (getKeybindings().matchesId(id, "app.ask.stopCountdown") && this.stopCountdown()) return true;
 		if (this.closed || this.#promptActive) return true;
 		this.resetCountdown();
 		if (matchesSelectCancel(id)) {
@@ -442,6 +457,10 @@ export class AskDialogModel {
 
 	/** Pointer actions and list events. */
 	action(act: string, keypath: string): void {
+		if (act === "stop-countdown") {
+			this.stopCountdown();
+			return;
+		}
 		if (this.closed || this.#promptActive) return;
 		this.options.claimKeys?.();
 		if (act === "cancel") return this.finishCancel();
@@ -577,7 +596,7 @@ export class AskDialogModel {
 	}
 
 	#timeout(): void {
-		if (this.closed) return;
+		if (this.closed || !this.countdownActive.peek()) return;
 		if (this.#promptActive) {
 			this.#timeoutExpired = true;
 			return;
@@ -805,11 +824,12 @@ export interface AskDialogProps {
 
 export function AskDialog(props: AskDialogProps): JSXNode {
 	const { model } = props;
-	if (model.remaining !== undefined) {
+	effect(() => {
+		if (!model.countdownActive()) return;
 		const timer = setInterval(() => model.tick(), 1000);
-		timer.unref?.();
+		timer.unref();
 		onCleanup(() => clearInterval(timer));
-	}
+	});
 	const skip = () => model.options.skipNotice?.();
 	return (
 		<col
@@ -866,9 +886,22 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 				);
 			}}
 			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
-				{model.options.timeout !== undefined && model.options.timeout > 0 && (
-					<elapsed format="short" age={-model.options.timeout} />
-				)}
+				{() => {
+					model.rev();
+					return (
+						model.remaining !== undefined && (
+							<>
+								<text text={`${model.remaining}s`} />
+								<ActionButton
+									id="stop-countdown"
+									label="Stop timer"
+									title="Keep the question open without auto-answer"
+									keys={actionKbd("app.ask.stopCountdown", "f8")}
+								/>
+							</>
+						)
+					);
+				}}
 				<spacer grow={1} />
 				<ActionButton id="note" label="Note" title="Add a note to the highlighted answer  n" keys={["n"]} />
 				<ActionButton id="cancel" label="Cancel" title="Cancel without answering" />

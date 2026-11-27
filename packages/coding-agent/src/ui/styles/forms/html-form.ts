@@ -589,7 +589,9 @@ function tallest(cx: PaintContext, look: HtmlFormLook, width: number, current: V
 function title(look: HtmlFormLook): string {
 	const progress = look.model.progress();
 	const head = `${look.title ?? "Ask"}${progress ? ` · ${progress}` : ""}`;
-	return look.remaining === undefined ? head : `${head} (${Math.ceil(look.remaining / 1000)}s)`;
+	return look.remaining === undefined
+		? head
+		: `${head} (${Math.ceil(look.remaining / 1000)}s · ${actionKey("app.ask.stopCountdown")} stop timer)`;
 }
 
 function paintHtmlForm(node: UiNode, cx: PaintContext): Block {

@@ -705,7 +705,7 @@ export interface CreateAgentSessionOptions {
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
 	 * operator did not approve.
 	 */
-	assertDispatchModel?: (model: Model) => void;
+	assertDispatchModel?: (model: Model, options?: Pick<SimpleStreamOptions, "reasoning" | "disableReasoning">) => void;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -2845,7 +2845,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
-			commitTodoPhases: phases => session.commitTodoPhases(phases),
+			commitTodoPhases: (phases, op) => session.commitTodoPhases(phases, op),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
@@ -3237,6 +3237,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// rebuild their own session-scoped extensions.
 		toolSession.extensionPaths = extensionPaths;
 		toolSession.effectiveExtensionRoots = buildSessionExtensionRoots;
+		toolSession.expectsSubagentRouting = () => {
+			const roots = buildSessionExtensionRoots();
+			const paths = roots.mode === "explicit-only" ? roots.explicit : [...roots.explicit, ...roots.configured];
+			if (
+				roots.mode !== "explicit-only" &&
+				cfgDisabledExtensions.get(settings).includes("extension-module:decision-workflow")
+			)
+				return false;
+			return paths.some(extensionPath => /(?:^|[\\/])decision-workflow(?:[\\/]|$)/i.test(extensionPath));
+		};
 
 		// Inline source ids must remain stable when caller factories are rebound in
 		// child sessions. Start after any prepared inline sources so SDK-provided
@@ -4387,7 +4397,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// a mid-session model switch re-decides it. Prompt and agent (description
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
-			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+			shouldInlineToolDescriptors(
+				cfgInlineToolDescriptors.get(settings),
+				(agent?.state.model ?? model)?.id,
+				(agent?.state.model ?? model)?.provider,
+			);
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
@@ -4569,7 +4583,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.filter(mapping => toolCommandPromptDocs?.catalog.has(mapping.name))
 					.map(mapping => mapping.name),
 			);
-			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
+			// Antigravity's account tier refuses a request carrying the generated route
+			// docs, so an antigravity-cli session keeps its tools but omits them.
+			const antigravityCli = (agent?.state.model ?? model)?.provider === "antigravity-cli";
+			if (!antigravityCli && (projection.mappings.length > 0 || projection.hasOmittedMappings)) {
 				appendParts.push(
 					prompt
 						.render(mcpToolCommandGuidanceTemplate, {
@@ -5169,7 +5186,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
-				options.assertDispatchModel?.(streamModel);
+				options.assertDispatchModel?.(streamModel, streamOptions);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();

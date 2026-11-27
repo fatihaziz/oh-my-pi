@@ -83,6 +83,7 @@ export type {
 } from "./task/task-details";
 // Tools (detail types and utilities)
 export * from "./tools";
+export { stripRawOutputArtifactNotice } from "./tools/output-meta-format";
 export * from "./tools/hashline-header-path";
 export * from "./utils/github";
 // Helpers and setting handles for extensions, so they need not import internal paths

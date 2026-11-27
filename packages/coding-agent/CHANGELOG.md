@@ -295,6 +295,18 @@
 - Fixed `/loop` iterations and `/goal` continuations firing ~800ms after a turn yields to wait on background subagents or jobs; they now wait until the run finishes ([#19781](https://github.com/can1357/oh-my-pi/issues/19781))
 - Fixed Codex and OpenAI API web search ignoring the `web` role's thinking level (`openai-codex/gpt-6-luna:xhigh`); the level now reaches the request as `reasoning.effort` ([#19793](https://github.com/can1357/oh-my-pi/issues/19793))
 - Fixed plan review measuring "Approve and keep context" against the pre-plan model instead of the tier chosen in the "continue with" slider, so switching to a larger-context tier now enables it ([#19660](https://github.com/can1357/oh-my-pi/issues/19660))
+### Fixed
+
+- Antigravity CLI replaces fingerprint-matched identity and tool catalog phrases that Google Cloud Code Assist rejects with 429 RESOURCE_EXHAUSTED, so Gemini 4 models answer instead of retrying a quota error.
+- `/plan <prompt>` pauses an active goal without dropping it or losing the supplied prompt and images.
+- Approving a plan for execution replaces the previous unfinished goal and its checklist. Entering plan mode alone still pauses the goal without dropping it.
+- Plan mode now explains when to use shared rules and milestone gates, and how to report a blocker without closing unfinished tasks.
+- Plan review offers **Refine plan** before any annotation in the terminal and Tern. Canceling or submitting blank feedback leaves the review open.
+- Plan mode checks decision-relevant external facts before asking preferences or proposing a plan.
+
+### Added
+
+- Extensions receive `todo_committed` after the native todo snapshot becomes visible in the journal. Wrapped `tool_result` events expose whether the call is programmatic, and the SDK exports the native raw-output footer classifier.
 
 ## [19.0.0] - 2026-11-18
 
@@ -653,6 +665,9 @@
 - Language servers now recognize edits made shortly after a file is created, including on macOS.
 - Bash commands displayed in the Pseudo shell view now remain accurate while streaming through heredocs, substitutions, loops, continuations, arithmetic expressions, and background execution.
 - Resuming a session or reviving a subagent after a retry fallback with a thinking suffix (e.g. `:xhigh`) now restores the primary model's own thinking level instead of keeping the fallback's ([#19273](https://github.com/can1357/oh-my-pi/issues/19273)).
+### Added
+
+- Added `ask.recommendedTimeout` (seconds, 0 disables): the `ask` tool submits its recommended answers after the deadline, in plan mode too. A radio group without a preselected option gets a judge-picked recommendation first (a second, decisive round when the first asks for more evidence); when no judge answers, the form waits for the user instead of submitting the question unanswered. `ask.timeout` and `cfg://` approval prompts are unchanged
 
 ## [18.20.0] - 2026-11-12
 

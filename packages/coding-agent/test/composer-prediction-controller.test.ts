@@ -77,6 +77,7 @@ interface HarnessOptions {
 	focusedAgentId?: string;
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
+	roleModel?: Model;
 	deadlineMs?: number;
 	meterProvider?: MeterProvider;
 }
@@ -114,6 +115,7 @@ function harness(options: HarnessOptions = {}) {
 			"composer.predictionAlternatives": options.alternatives ?? false,
 		}),
 		viewSession: session,
+		session: { resolveRoleModel: () => options.roleModel },
 		focusedAgentId: options.focusedAgentId,
 		composer: editor,
 	} as unknown as ConstructorParameters<typeof ComposerPredictionController>[0];
@@ -224,6 +226,23 @@ describe("ComposerPredictionController", () => {
 		expect(capped.turns[0]!.options.maxTokens).toBe(1024);
 		expect(uncapped.turns).toHaveLength(1);
 		expect(uncapped.turns[0]!.options.maxTokens).toBeUndefined();
+	});
+
+	it("routes predictions independently when the predict role resolves to another model", () => {
+		const roleModel = {
+			id: "openrouter/tencent/hy4-flash:nitro",
+			provider: "9router",
+			api: "openai-completions",
+		} as Model;
+		const scoped = harness({ roleModel });
+		scoped.controller.request();
+		expect(scoped.turns[0]!.options.model).toBe(roleModel);
+		expect(scoped.turns[0]!.options.maxTokens).toBeUndefined();
+
+		const active = harness({ roleModel: MODEL });
+		active.controller.request();
+		expect(active.turns[0]!.options.model).toBeUndefined();
+		expect(active.turns[0]!.options.maxTokens).toBe(1024);
 	});
 
 	it("aborts a stalled prediction at the deadline", async () => {

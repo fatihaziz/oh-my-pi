@@ -127,6 +127,24 @@ describe("Submit", () => {
 	});
 });
 
+test("stopping auto-answer keeps a pending Ask open through navigation and later ticks", () => {
+	const sent: ExtensionAskDialogResult[] = [];
+	const model = new AskDialogModel(
+		[{ id: "mode", question: "How?", options: [{ label: "Default" }, { label: "Manual" }], recommended: 0 }],
+		{ onSubmit: result => void sent.push(result), onCancel() {}, onPrompt: async () => undefined },
+		{ timeout: 1_000 },
+	);
+	model.action("stop-countdown", "actions/stop-countdown");
+	model.key("down", undefined);
+	model.tick();
+	model.tick();
+	expect(sent).toEqual([]);
+	model.key("enter", undefined);
+	expect(sent).toEqual([
+		expect.objectContaining({ kind: "submit", results: [expect.objectContaining({ selectedOptions: ["Manual"] })] }),
+	]);
+});
+
 describe("Ctrl+O", () => {
 	const mountAsk = (asked: ExtensionAskDialogQuestion[]) => {
 		const model = new AskDialogModel(

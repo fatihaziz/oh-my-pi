@@ -166,6 +166,22 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				/>
 			)}
 			<spacer grow={1} />
+			{() => {
+				rev();
+				return (
+					model.refine &&
+					!model.hasFeedback && (
+						<button
+							key="refine"
+							role="omp.btn"
+							text={model.refine.label}
+							icon="edit"
+							keys={["r"]}
+							actions={{ click: "refine" }}
+						/>
+					)
+				);
+			}}
 			{model.callbacks.onSave && <button key="save" role="omp.btn" text="Save" actions={{ click: "save" }} />}
 			<button
 				key="cancel"
@@ -180,6 +196,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 	const hints = (): KeycapHint[] => {
 		rev();
 		const out: KeycapHint[] = [];
+		if (model.refine) out.push({ keys: [["r"]], label: "refine" });
 		if (model.slider) out.push({ keys: [["left"], ["right"]], label: "model" });
 		if (model.sidebarShown()) {
 			out.push({ keys: UP_DOWN, label: "section" }, { keys: [["d"]], label: "delete section" });

@@ -96,6 +96,7 @@ interface MountedAsk {
 	setFocused?(focused: boolean): void;
 	/** Its keys on one line, for the composer under it to show while the ask holds them. */
 	keyHints?(): string;
+	stopCountdown(): boolean;
 }
 
 /** Where a local ask shows; see `#mountAsk`. */
@@ -822,6 +823,11 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/** Stops the pending ask's auto-answer countdown without taking focus; false when none runs. */
+	stopAskCountdown(): boolean {
+		return this.#ask.peek()?.stopCountdown() ?? false;
+	}
+
 	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
@@ -857,12 +863,17 @@ export class ExtensionUiController {
 	 * just over it. The ask takes the keys unless the composer holds a draft, whose sending skips it;
 	 * Shift+Tab, Tab past the ask's last stop and clicks move the keys between them.
 	 */
-	#mountAsk(view: () => JSXNode, setFocused?: (focused: boolean) => void, keyHints?: () => string): AskSlot {
+	#mountAsk(
+		view: () => JSXNode,
+		stopCountdown: () => boolean,
+		setFocused?: (focused: boolean) => void,
+		keyHints?: () => string,
+	): AskSlot {
 		this.ctx.closeLinkBrowser();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, setFocused, keyHints };
+		const ask: MountedAsk = { node: node!, stopCountdown, setFocused, keyHints };
 		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
@@ -930,10 +941,12 @@ export class ExtensionUiController {
 				() => {
 					// The form's countdown reads the clock reactively: tick it while one runs.
 					const now = signal(Date.now());
-					if (timeout !== undefined) {
+					effect(() => {
+						if (timeout === undefined || !model.countdownActive()) return;
 						const ticker = setInterval(() => now.set(Date.now()), Math.min(250, Math.max(1, timeout)));
+						ticker.unref();
 						onCleanup(() => clearInterval(ticker));
-					}
+					});
 					return HtmlFormDialog({
 						model,
 						media,
@@ -943,6 +956,7 @@ export class ExtensionUiController {
 						skipNotice: () => this.#skipNotice(),
 					});
 				},
+				() => model.stopCountdown(),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -1235,7 +1249,10 @@ export class ExtensionUiController {
 					terminalRows: () => this.ctx.shell.size().rows,
 				},
 			);
-			const slot = this.#mountAsk(() => AskDialog({ model }));
+			const slot = this.#mountAsk(
+				() => AskDialog({ model }),
+				() => model.stopCountdown(),
+			);
 
 			return () => {
 				closed = true;

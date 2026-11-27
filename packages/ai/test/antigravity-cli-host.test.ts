@@ -1024,6 +1024,24 @@ describe("AgyHost quota retry notices", () => {
 		expect(extractProviderRetryHint(model.provider, result.message)).toBe((3 * 60 + 40) * 60_000);
 	});
 
+	it("fails a warning-only end_turn even when ACP sends no retry notices", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hi")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("\n⚠ RESOURCE_");
+		fake.text("EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const error = await run.done.then(
+			() => undefined,
+			cause => cause,
+		);
+		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
+		expect(result.stopReason).toBe("error");
+		expect(result.status).toBe(429);
+		expect(result.message).toContain("RESOURCE_EXHAUSTED");
+	});
+
 	it("keeps prose about API errors and quota codes as visible text", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("explain the error")]);

@@ -13,6 +13,7 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-selector";
 import { type PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type {
 	Extension,
@@ -35,6 +36,7 @@ import { createInteractiveModeContext, renderTranscript } from "./helpers/intera
 import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./helpers/mode-terminal";
 
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 
 /**
  * Matches the plan-approved synthetic-prompt dispatch. `#approvePlan` calls
@@ -86,7 +88,7 @@ function observeExtensionEvents(session: AgentSession, onEvent?: (event: Extensi
 	};
 	Object.defineProperty(session, "extensionRunner", {
 		configurable: true,
-		get: () => ({ emit }),
+		get: () => ({ emit, hasHandlers: () => false }),
 	});
 	return events;
 }
@@ -208,13 +210,13 @@ describe("InteractiveMode plan review rendering", () => {
 		return caught;
 	}
 
-	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-plan-review-");
+	async function createSession(extensions: Extension[] = []): Promise<void> {
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) {
 			throw new Error("Expected claude-sonnet-4-5 to exist in registry");
 		}
 
+		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -224,11 +226,19 @@ describe("InteractiveMode plan review rendering", () => {
 					messages: [],
 				},
 			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			sessionManager,
 			settings: Settings.isolated(),
 			modelRegistry,
+			extensionRunner: extensions.length
+				? new ExtensionRunner(extensions, new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry)
+				: undefined,
 		});
 		await createMode();
+	}
+
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("@pi-plan-review-");
+		await createSession();
 	});
 
 	afterEach(async () => {
@@ -262,6 +272,19 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 		await mode.initHooksAndCustomTools();
 		return runner;
+	}
+
+	const previousTodos = [{ name: "Existing work", tasks: [{ content: "Old task", status: "pending" as const }] }];
+	async function seedPreviousGoal(status: "active" | "paused" | "budget-limited" = "active") {
+		const state = await session.goalRuntime.createGoal({ objective: "Existing work" });
+		if (status === "paused") await session.goalRuntime.pauseGoal();
+		if (status === "budget-limited") {
+			session.setGoalModeState({ ...state, goal: { ...state.goal, status, tokenBudget: 1, tokensUsed: 1 } });
+		}
+		mode.goalModeEnabled = status !== "paused";
+		mode.goalModePaused = status === "paused";
+		session.commitTodoPhases(structuredClone(previousTodos));
+		return structuredClone(session.getGoalModeState());
 	}
 
 	it("exits empty plan mode without confirmation", async () => {
@@ -360,7 +383,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 	it("lets an extension approve the open review through the same execute path", async () => {
 		const planFilePath = "local://PLAN.md";
-		const planContent = "# Plan\n\nDo the thing.";
+		const planContent =
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
@@ -370,7 +394,8 @@ describe("InteractiveMode plan review rendering", () => {
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 7320, contextWindow: 10000, percent: 73.2 });
-		const clear = vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
+		const originSessionId = session.sessionManager.getSessionId();
+		const clear = vi.spyOn(mode, "handleClearCommand");
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		let answered: boolean | undefined;
 		const recorder = planReviewRecorder("remote", (event, ctx) => {
@@ -386,7 +411,7 @@ describe("InteractiveMode plan review rendering", () => {
 		);
 		expect(answered).toBe(true);
 		expect(requested).toMatchObject({
-			sessionId: session.sessionManager.getSessionId(),
+			sessionId: originSessionId,
 			title: "PLAN",
 			planFilePath,
 			planContent,
@@ -413,12 +438,14 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 9600, contextWindow: 10000, percent: 96 });
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const refused: boolean[] = [];
 		let stayedOpen = false;
@@ -453,12 +480,14 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 9600, contextWindow: 10000, percent: 96 });
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const opened = Promise.withResolvers<PlanReviewRequestedEvent>();
 		let keepAfterMutation: boolean | undefined;
@@ -502,7 +531,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nRun this on the slow tier.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nRun this on the slow tier.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.getPlanModeState()?.enabled).toBe(true);
@@ -542,7 +574,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -577,11 +612,13 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const requestedEvents: PlanReviewRequestedEvent[] = [];
 		const resolvedEvents: PlanReviewResolvedEvent[] = [];
@@ -678,7 +715,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -759,12 +799,14 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		onOverlayShown(() => pressKey(mode.shell, "enter"));
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		let remoteAccepted: boolean | undefined;
 		const events = observeExtensionEvents(session, event => {
@@ -971,7 +1013,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDo the thing.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDo the thing.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -1100,8 +1145,12 @@ describe("InteractiveMode plan review rendering", () => {
 		mode.onInputCallback = input => submissions.push(input);
 		const promptSpy = vi.spyOn(session, "prompt");
 
+		mode.composer.setText("Existing draft");
 		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+		// An annotated refinement dispatches its own feedback and leaves the composer draft in place.
+		expect(mode.composer.text()).toBe("Existing draft");
 		expect(mode.cancelPendingSubmission()).toBe(true);
+		expect(mode.composer.text()).toBe("Existing draft");
 
 		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
 		expect(mode.markPendingSubmissionStarted(submissions[1]!)).toBe(true);
@@ -1118,7 +1167,9 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nbody");
+		await Bun.write(resolvedPlanPath, "# Plan\n\nbody\n\n## Todo\n- Implement the plan.");
+		const previousGoal = await seedPreviousGoal("paused");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -1141,8 +1192,14 @@ describe("InteractiveMode plan review rendering", () => {
 			title: "PLAN",
 		});
 
-		expect(startSpy).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("needs detail") }));
+		expect(startSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ text: expect.stringContaining("needs detail") }),
+			{ preserveDraft: true },
+		);
 		expect(onInput).toHaveBeenCalledTimes(1);
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+		expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(false);
 	});
 
 	it("promotes the reviewed plan path into plan-mode state before refining", async () => {
@@ -1303,6 +1360,255 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(mode.shell.overlays.open()).toBe(true);
 	});
 
+	it("dismisses a review without annotations without injecting a refinement and restores the editor", async () => {
+		const planFilePath = "local://PLAN.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Plan\n\nbody");
+
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		mode.shell.focus(mode.composer.field);
+		const abortSpy = vi.spyOn(session, "abort").mockResolvedValue();
+		const errorSpy = vi.spyOn(mode, "showError");
+		const startSpy = vi.spyOn(mode, "startPendingSubmission");
+		const onInput = vi.fn();
+		mode.onInputCallback = onInput;
+
+		await mode.handlePlanApproval(
+			{ planFilePath, planExists: true, title: "PLAN" },
+			{
+				onOpened: () => {
+					pressKey(mode.shell, "escape");
+				},
+			},
+		);
+
+		expect(abortSpy).toHaveBeenCalledTimes(1);
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		expect(mode.planModeEnabled).toBe(true);
+		expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining("Failed to refine plan"));
+		expect(startSpy).not.toHaveBeenCalled();
+		expect(onInput).not.toHaveBeenCalled();
+		expect(session.isPlanInternalAbortPending).toBe(false);
+	});
+
+	it("returns an unannotated refinement to the composer without submitting, then sends a chat message once", async () => {
+		const planFilePath = "local://refine-plan.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Draft\n\n## Todo\n- [ ] First task\n");
+		const previousGoal = await seedPreviousGoal("paused");
+		const sessionId = session.sessionManager.getSessionId();
+		const draft = "Existing draft\nwith a second line kept in the composer";
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		mode.composer.setText(draft);
+		mode.shell.focus(mode.composer.field);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		const startSpy = vi.spyOn(mode, "startPendingSubmission");
+		const onInput = vi.fn();
+		mode.onInputCallback = onInput;
+		const events = observeExtensionEvents(session);
+
+		await mode.handlePlanApproval(
+			{ planFilePath, planExists: true, title: "Draft" },
+			{
+				onOpened: () => {
+					pressKey(mode.shell, "r");
+				},
+			},
+		);
+
+		// The review closed into the existing composer: nothing dispatched, nothing approved, no draft touched.
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		expect(mode.planModeEnabled).toBe(true);
+		expect(mode.planModePlanFilePath).toBe(planFilePath);
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(mode.composer.text()).toBe(draft);
+		expect(onInput).not.toHaveBeenCalled();
+		expect(startSpy).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+		expect(events.filter(event => event.type === "plan_review_resolved")).toEqual([
+			expect.objectContaining({ choice: "refine", by: "local" }),
+		]);
+
+		// The ordinary chat handler still owns the composer: the draft is text, not a submission, until Enter.
+		new InputController(mode).setupEditorSubmitHandler();
+		mode.composer.setDisableSubmit(false);
+		mode.composer.setText("Add a rollback step");
+		expect(onInput).not.toHaveBeenCalled();
+		expect(startSpy).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+
+		const dispatched = Promise.withResolvers<SubmittedUserInput>();
+		mode.onInputCallback = input => {
+			onInput(input);
+			dispatched.resolve(input);
+		};
+		mode.composer.submit();
+		const input = await dispatched.promise;
+		expect(input?.text).toBe("Add a rollback step");
+		expect(input?.text).not.toContain("Refinement feedback");
+		expect(onInput).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.planModeEnabled).toBe(true);
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+	});
+
+	it.each([
+		["execute", "active"],
+		["compact", "budget-limited"],
+		["keep", "paused"],
+	] as const)(
+		"initializes the edited checklist as one native goal for %s, replacing a %s goal",
+		async (choice, status) => {
+			const planFilePath = "local://goal-plan.md";
+			const resolved = resolveLocalUrlToPath(planFilePath, {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			});
+			await Bun.write(resolved, "# Draft\n\n## Todo\n- [ ] Old item");
+			const objective =
+				"## Todo\n1. [ ] Build the feature; inspect the result.\n2. [ ] Verify the feature; confirm the check passes.";
+			const edited = [
+				"# Approved",
+				"## Hard rules\nDo not change the source file.",
+				"## Approach\n### Milestone 1: Prepare\nBuild the feature.\n\n### Milestone 2: Verify\nRun the check.",
+				objective,
+				"",
+			].join("\n\n");
+			const previousGoal = await seedPreviousGoal(status);
+			const drop = vi.spyOn(session.goalRuntime, "dropGoal");
+			mode.planModeEnabled = true;
+			mode.planModePlanFilePath = planFilePath;
+			vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "todo", "goal"]);
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialog) => {
+				dialog?.onPlanEdited?.(edited);
+				return choice;
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+			const sent = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+			const originSessionId = session.sessionManager.getSessionId();
+			if (choice === "execute") {
+				const newSession = session.sessionManager.newSession.bind(session.sessionManager);
+				vi.spyOn(session.sessionManager, "newSession").mockImplementation(async opts => {
+					expect(session.sessionManager.getSessionId()).toBe(originSessionId);
+					expect(drop).toHaveBeenCalledTimes(1);
+					expect(session.getGoalModeState()).toBeUndefined();
+					expect(session.sessionManager.getEntries().at(-1)).toMatchObject({ type: "mode_change", mode: "none" });
+					expect(session.getTodoPhases()).toEqual(previousTodos);
+					return newSession(opts);
+				});
+			}
+			if (choice === "compact") {
+				vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_instructions, _mode, beforeFlush) => {
+					expect(session.getGoalModeState()).toEqual(previousGoal);
+					expect(session.getTodoPhases()).toEqual(previousTodos);
+					expect(drop).not.toHaveBeenCalled();
+					await beforeFlush?.("ok");
+					expect(session.getGoalModeState()?.goal.objective).toBe(objective);
+					expect(session.getTodoPhases()[0]?.tasks).toHaveLength(2);
+					return "ok";
+				});
+			}
+			await mode.handlePlanApproval({ planFilePath, planExists: true, title: "Plan" });
+			expect(drop).toHaveBeenCalledTimes(1);
+			expect(session.sessionManager.getSessionId() !== originSessionId).toBe(choice === "execute");
+			expect(session.getGoalModeState()?.goal.id).not.toBe(previousGoal?.goal.id);
+			expect(session.getGoalModeState()?.goal.objective).toBe(objective);
+			expect(session.getTodoPhases()).toHaveLength(1);
+			expect(session.getTodoPhases()[0]?.tasks.map(task => task.content)).toEqual([
+				"Build the feature; inspect the result.",
+				"Verify the feature; confirm the check passes.",
+			]);
+			const approvedCall = sent.mock.calls.find(isPlanApprovedCall);
+			expect(approvedCall).toBeDefined();
+			expect(approvedCall?.[0]).toContain(edited.trimEnd());
+			expect(approvedCall?.[0]).toContain(
+				"The native todo tracker is initialized from the final `## Todo` checklist",
+			);
+			expect(sent.mock.calls.filter(isPlanApprovedCall)).toHaveLength(1);
+		},
+	);
+
+	it.each([
+		[
+			"numbered ## Tasks",
+			"## Tasks\n1. Build the feature.\n   - Keep sub-detail attached.\n2. Verify tests pass.",
+			["Build the feature.\n- Keep sub-detail attached.", "Verify tests pass."],
+		],
+		["bulleted ## Todo", "## Todo\n- Implement change\n- Run verification", ["Implement change", "Run verification"]],
+	])("accepts %s lists without requiring checkboxes", async (_label, section, expectedTasks) => {
+		const planFilePath = "local://goal-flex-plan.md";
+		const resolved = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolved, `# Plan\n\n${section}\n`);
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "todo", "goal"]);
+		vi.spyOn(mode, "showPlanReview").mockResolvedValue("keep");
+		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "Plan" });
+		expect(session.getGoalModeState()?.goal.objective).toBe(section);
+		expect(session.getTodoPhases()[0]?.tasks.map(task => task.content)).toEqual(expectedTasks);
+	});
+
+	it.each([
+		["missing checklist", "Plan execution requires a non-empty final"],
+		["goal disabled", "Goal mode is disabled (goal.enabled)"],
+		["activation failure", "goal activation denied"],
+		["tool setup failure", "goal tool setup denied"],
+		["todo setup failure", "todo persistence denied"],
+	] as const)("does not dispatch an approved plan on %s", async (failure, detail) => {
+		const planFilePath = "local://blocked-plan.md";
+		const resolved = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		const plan =
+			failure === "missing checklist" ? "# Plan\nNo checklist." : "# Plan\n\n## Todo\n- [ ] Execute and verify.";
+		await Bun.write(resolved, plan);
+		const previousGoal = await seedPreviousGoal("paused");
+		if (failure === "goal disabled") cfgGoalEnabled.set(session.settings, false);
+		if (failure === "activation failure") {
+			vi.spyOn(session.goalRuntime, "createGoal").mockRejectedValue(new Error("goal activation denied"));
+		} else if (failure === "tool setup failure") {
+			vi.spyOn(session, "setActiveToolsByName").mockRejectedValueOnce(new Error("goal tool setup denied"));
+		} else if (failure === "todo setup failure") {
+			vi.spyOn(session, "commitTodoPhases").mockImplementationOnce(phases => {
+				session.setTodoPhases(phases);
+				throw new Error("todo persistence denied");
+			});
+		}
+		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		vi.spyOn(mode, "showPlanReview").mockResolvedValue("keep");
+		const sent = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		const error = vi.spyOn(mode, "showError");
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "Plan" });
+		expect(sent.mock.calls.filter(isPlanApprovedCall)).toHaveLength(0);
+		expect(error).toHaveBeenCalledWith(expect.stringContaining(detail));
+		expect(await Bun.file(resolved).text()).toBe(plan);
+		const rejectedBeforeActivation = failure === "missing checklist" || failure === "goal disabled";
+		expect(session.getGoalModeState()).toEqual(rejectedBeforeActivation ? previousGoal : undefined);
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+	});
+
 	it("approves with in-overlay edits and mirrors them to the plan file", async () => {
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
@@ -1313,12 +1619,12 @@ describe("InteractiveMode plan review rendering", () => {
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
-		const edited = "# Plan\n\nedited body\n";
+		const edited =
+			"# Plan\n\nedited body\n\n## Todo\n\n- [ ] Implement the change; confirm behavior.\n- [ ] Verify the result with the focused check.\n";
 		vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialogOptions) => {
 			dialogOptions?.onPlanEdited?.(edited);
 			return "execute";
 		});
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		const promptSpy = vi.spyOn(session, "prompt").mockImplementation(async promptText => {
 			if (typeof promptText === "string" && promptText.startsWith("Plan approved.")) {
 				const persisted = await Bun.file(resolvedPlanPath).text();
@@ -1343,53 +1649,113 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(await Bun.file(resolvedPlanPath).text()).toContain("edited body");
 	});
 
-	it("saves the overlay's plan to the chosen path and keeps the review and plan mode", async () => {
+	it("saves the edited plan without overwriting an existing file or starting a new session", async () => {
 		const planFilePath = "local://PLAN.md";
 		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
 		await Bun.write(resolvedPlanPath, "# Draft plan\n\noriginal body\n");
-
+		const existing = path.join(tempDir.path(), "taken-plan.md");
+		const destination = path.join(tempDir.path(), "custom-plan.md");
+		await Bun.write(existing, "sentinel\n");
+		const previousGoal = await seedPreviousGoal("paused");
+		const sessionId = session.sessionManager.getSessionId();
+		const modeJournal = session.sessionManager.getEntries().filter(entry => entry.type === "mode_change");
+		const draft = "Unsent first line\nunsent second line";
+		mode.composer.setText(draft);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
-		const edited = "# Auto QA\n\nSave the final plan.\n\n## Verify\n\n- run focused tests\n";
-		const saved = Promise.withResolvers<string>();
-		vi.spyOn(mode, "showStatus").mockImplementation(message => {
-			if (message.startsWith("Saved plan to")) saved.resolve(message);
-		});
-		vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialogOptions) => {
-			// Save leaves the review up: the operator dismisses it afterwards.
-			dialogOptions?.onSave?.(edited);
-			await saved.promise;
-			return undefined;
-		});
-		const generateTitle = vi.spyOn(session, "generateTitle").mockResolvedValue("Auto QA");
-		const destination = path.join(tempDir.path(), "AUTO_QA_PLAN.md");
-		// The save dialog suggests a name from the generated title; Enter takes the suggestion.
-		onOverlayShown(() => {
-			void (async () => {
-				await generateTitle.mock.results[0]?.value;
-				await Promise.resolve();
-				pressKey(mode.shell, "enter");
-			})();
-		});
+		const drop = vi.spyOn(session.goalRuntime, "dropGoal");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const clear = vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
-
-		await mode.handlePlanApproval({
-			planFilePath,
-			planExists: true,
-			title: "DRAFT",
-		});
-
-		expect(generateTitle).toHaveBeenCalledWith(
-			"# Auto QA\nSave the final plan.\n## Verify\n- run focused tests",
-			expect.any(String),
+		vi.spyOn(session, "generateTitle").mockResolvedValue("Auto QA");
+		const events = observeExtensionEvents(session);
+		const review = catchReview();
+		const edited = "# Auto QA\n\nSave the final plan.\n\n## Todo\n\n- run focused tests\n";
+		const approval = mode.handlePlanApproval(
+			{ planFilePath, planExists: true, title: "DRAFT" },
+			{
+				onOpened: () => {
+					pressKey(mode.shell, "down");
+					review.current!.setPlanContent(edited);
+					review.current!.action("", "save");
+				},
+			},
 		);
+		await term.waitFor(rows => rows.join("\n").includes("AUTO_QA_PLAN.md"));
+		const field = mode.shell.focused();
+		term.type("taken-plan.md");
+		term.press("enter");
+		await term.waitFor(rows => rows.join("\n").includes("already exists"));
+		expect(await Bun.file(existing).text()).toBe("sentinel\n");
+		expect(mode.shell.focused()).toBe(field);
+		for (const _ of "taken-plan.md") term.press("backspace");
+		term.type("custom-plan.md");
+		term.press("enter");
+		await approval;
+		await term.waitFor(rows => rows.join("\n").includes("Saved plan to"));
 		expect(await Bun.file(destination).text()).toBe(edited);
-		expect(await saved.promise).toContain("Saved plan to");
-		expect(clear).not.toHaveBeenCalled();
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		expect(mode.composer.text()).toBe(draft);
+		expect(events.filter(event => event.type === "plan_review_resolved")).toEqual([
+			expect.objectContaining({ choice: "save", by: "local" }),
+		]);
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
 		expect(mode.planModeEnabled).toBe(true);
+		expect(mode.planModePlanFilePath).toBe(planFilePath);
+		expect(session.sessionManager.getEntries().filter(entry => entry.type === "mode_change")).toEqual(modeJournal);
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+		expect(drop).not.toHaveBeenCalled();
+		expect(clear).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("closes an open path picker without writing when an extension refines the review", async () => {
+		const planFilePath = "local://PLAN.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Draft plan\n\nbody\n");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		const draft = "Keep this draft";
+		mode.composer.setText(draft);
+		vi.spyOn(session, "generateTitle").mockResolvedValue("Auto QA");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		const onInput = vi.fn();
+		mode.onInputCallback = onInput;
+		let refine: (() => boolean) | undefined;
+		const recorder = planReviewRecorder("remote", (event, ctx) => {
+			refine = () => ctx.resolvePlanReview(event.reviewId, "refine", { feedback: "Clarify rollback" });
+		});
+		await loadExtensions(recorder.extension);
+		const review = catchReview();
+		const approval = mode.handlePlanApproval(
+			{ planFilePath, planExists: true, title: "DRAFT" },
+			{
+				onOpened: () => {
+					pressKey(mode.shell, "down");
+					review.current!.action("", "save");
+				},
+			},
+		);
+		await term.waitFor(rows => rows.join("\n").includes("Save plan"));
+		term.type("late-plan.md");
+		expect(refine?.()).toBe(true);
+		await approval;
+		expect(await recorder.resolved).toMatchObject({ choice: "refine", by: "extension" });
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		expect(mode.composer.text()).toBe(draft);
+		expect(await Bun.file(path.join(tempDir.path(), "late-plan.md")).exists()).toBe(false);
+		expect(await Bun.file(path.join(tempDir.path(), "AUTO_QA_PLAN.md")).exists()).toBe(false);
+		expect(onInput).toHaveBeenCalledTimes(1);
+		expect(onInput.mock.calls[0]?.[0]).toMatchObject({ text: "Clarify rollback" });
+		expect(prompt).not.toHaveBeenCalled();
 	});
 
 	it("carries pre-approval local artifacts into the fresh approve-and-execute session", async () => {
@@ -1407,13 +1773,11 @@ describe("InteractiveMode plan review rendering", () => {
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
-		const planContent = "# Plan\n\nfinal approved body\n";
+		const planContent =
+			"# Plan\n\nfinal approved body\n\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.";
 		vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialogOptions) => {
 			dialogOptions?.onPlanEdited?.(planContent);
 			return "execute";
-		});
-		vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
-			await session.sessionManager.newSession();
 		});
 		let artifactAtPrompt = "";
 		let planAtPrompt = "";
@@ -1560,7 +1924,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nKeep the large context.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nKeep the large context.\n\n## Todo\n\n- Verify execution on the selected tier.",
+		);
 		await mode.handlePlanModeCommand();
 		const tokens = 300_000;
 		vi.spyOn(session, "getContextUsage").mockImplementation(options => {
@@ -1701,7 +2068,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nKeep context.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nKeep context.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -1717,7 +2087,9 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 
 		expect(clear).not.toHaveBeenCalled();
-		expect(await Bun.file(resolvedFinalPlanPath).text()).toBe("# Plan\n\nKeep context.");
+		expect(await Bun.file(resolvedFinalPlanPath).text()).toBe(
+			"# Plan\n\nKeep context.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		expect(prompt).toHaveBeenCalledWith(expect.any(String), {
 			synthetic: true,
 		});
@@ -1735,7 +2107,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nKeep context.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nKeep context.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -1792,7 +2167,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nbody");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nbody\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 
@@ -1840,7 +2218,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nbody");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nbody\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 
@@ -1881,7 +2262,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nbody");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nbody\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 
@@ -1943,12 +2327,15 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nClear context.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nClear context.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
-		const clear = vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
+		const clear = vi.spyOn(mode, "handleClearCommand");
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 
 		await mode.handlePlanApproval({
@@ -1961,6 +2348,53 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(prompt).toHaveBeenCalledWith(expect.any(String), {
 			synthetic: true,
 		});
+	});
+
+	it("does not dispatch an approved plan when the fresh session is vetoed", async () => {
+		mode.stop();
+		await session.dispose();
+		const veto = vi.fn(async () => ({ cancel: true }));
+		const extension = planReviewExtension("veto", () => {});
+		extension.handlers.set("session_before_switch", [veto]);
+		term.dispose();
+		await createSession([extension]);
+		await mode.initHooksAndCustomTools();
+		const planFilePath = "local://PLAN.md";
+		const originSessionId = session.sessionManager.getSessionId();
+		await Bun.write(
+			resolveLocalUrlToPath(planFilePath, {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => originSessionId,
+			}),
+			"# Plan\n\n## Todo\n- [ ] Execute and verify.",
+		);
+		const previousGoal = await seedPreviousGoal("paused");
+		const drop = vi.spyOn(session.goalRuntime, "dropGoal");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+		const error = vi.spyOn(mode, "showError");
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+
+		expect(veto).toHaveBeenCalledTimes(1);
+		expect(drop).not.toHaveBeenCalled();
+		expect(session.sessionManager.getSessionId()).toBe(originSessionId);
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(session.getGoalModeState()?.goal).toMatchObject({ id: previousGoal?.goal.id, status: "paused" });
+		expect(
+			session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "mode_change")
+				.at(-1),
+		).toMatchObject({
+			mode: "goal_paused",
+			data: { goal: previousGoal?.goal },
+		});
+		expect(session.getTodoPhases()).toEqual(previousTodos);
+		expect(error).toHaveBeenCalledWith("Plan execution was not dispatched: Could not start a fresh session.");
+		expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(false);
 	});
 
 	it("executes on the slider-selected tier, surviving #exitPlanMode's model restore", async () => {
@@ -1986,7 +2420,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nRun this on the slow tier.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nRun this on the slow tier.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.getPlanModeState()?.enabled).toBe(true);
@@ -2037,7 +2474,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nKeep executing on the planning tier.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nKeep executing on the planning tier.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2086,7 +2526,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nDifferent thinking on the same model.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nDifferent thinking on the same model.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(opus.id);
@@ -2130,7 +2573,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nPreserve the configured auto selector.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nPreserve the configured auto selector.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(opus.id);
@@ -2173,7 +2619,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nNo slider, restore default.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nNo slider, restore default.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(opus.id);
@@ -2208,7 +2657,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCompact on the plan model.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCompact on the plan model.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2245,7 +2697,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCompact failure still dispatches.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCompact failure still dispatches.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2288,7 +2743,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCompact on plan model, execute on default.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCompact on plan model, execute on default.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2343,7 +2801,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCancel compaction, restore pre-plan model.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCancel compaction, restore pre-plan model.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2390,7 +2851,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nTransition before the queue flushes.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nTransition before the queue flushes.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2428,12 +2892,14 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nExecute then edit.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nExecute then edit.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 
 		await mode.handlePlanApproval({
@@ -2444,6 +2910,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(mode.planModeEnabled).toBe(false);
 		expect(session.getPlanReferencePath()).toBe(planFilePath);
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handleGoalModeCommand("drop");
 
 		await mode.handlePlanModeCommand();
 		expect(session.getPlanModeState()).toMatchObject({
@@ -2468,15 +2936,16 @@ describe("InteractiveMode plan review rendering", () => {
 					getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 					getSessionId: () => session.sessionManager.getSessionId(),
 				});
-				await Bun.write(resolvedPlanPath, "# Plan\n\nClean up the release notes.");
+				await Bun.write(resolvedPlanPath, "# Plan\n\n## Todo\n\n- [ ] Clean up the release notes.");
 
 				await mode.handlePlanModeCommand();
 
 				vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
-				vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
-				vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+				const sent = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 
 				await mode.handlePlanApproval({ planFilePath, planExists: true, title: "release-notes-cleanup" });
+
+				expect(sent.mock.calls.filter(isPlanApprovedCall)).toHaveLength(1);
 
 				expect(session.sessionManager.getSessionName()).toBe(expected);
 			} finally {
@@ -2491,13 +2960,15 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nAutosave me.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nAutosave me.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		cfgPlanAutosave.set(session.settings, true);
 
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const status = vi.spyOn(mode, "showStatus");
 
@@ -2508,7 +2979,9 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 
 		const saved = path.join(tempDir.path(), ".omp", "plans", "AUTOSAVE_PLAN.md");
-		expect(await Bun.file(saved).text()).toBe("# Plan\n\nAutosave me.");
+		expect(await Bun.file(saved).text()).toBe(
+			"# Plan\n\nAutosave me.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		expect(status).toHaveBeenCalledWith(expect.stringContaining("Saved plan to"));
 	});
 
@@ -2518,7 +2991,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nAutosave me.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nAutosave me.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		cfgPlanAutosave.set(session.settings, true);
@@ -2527,7 +3003,6 @@ describe("InteractiveMode plan review rendering", () => {
 		cfgPlanAutosaveDir.set(session.settings, path.join(blocker, "sub"));
 
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
-		vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 		const promptSpy = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 		const warning = vi.spyOn(mode, "showWarning");
 
@@ -2547,7 +3022,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCompact and execute.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCompact and execute.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -2598,7 +3076,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCompact, then execute on the pre-plan model.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCompact, then execute on the pre-plan model.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.model?.id).toBe(planModel.id);
@@ -2622,12 +3103,22 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCancel mid-compact.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCancel mid-compact.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
+		const previousGoal = await seedPreviousGoal("paused");
+		const drop = vi.spyOn(session.goalRuntime, "dropGoal");
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("compact");
-		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("cancelled");
+		vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_instructions, _mode, beforeFlush) => {
+			await beforeFlush?.("cancelled");
+			expect(session.getGoalModeState()).toEqual(previousGoal);
+			expect(session.getTodoPhases()).toEqual(previousTodos);
+			return "cancelled";
+		});
 		const showWarningSpy = vi.spyOn(mode, "showWarning");
 		const setPlanRefSpy = vi.spyOn(session, "setPlanReferencePath");
 		const markSentSpy = vi.spyOn(session, "markPlanReferenceSent");
@@ -2653,6 +3144,18 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(markSentSpy).not.toHaveBeenCalled();
 		// And — the contract — the plan-approved synthetic prompt was NOT dispatched.
 		expect(promptSpy.mock.calls.some(isPlanApprovedCall)).toBe(false);
+		expect(drop).not.toHaveBeenCalled();
+		expect(session.getGoalModeState()).toEqual(previousGoal);
+		expect(
+			session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "mode_change")
+				.at(-1),
+		).toMatchObject({
+			mode: "goal_paused",
+			data: { goal: previousGoal?.goal, approvedPlanFilePath: planFilePath },
+		});
+		expect(session.getTodoPhases()).toEqual(previousTodos);
 	});
 
 	it("Approve and compact context retains annotations when compaction cancels before dispatch", async () => {
@@ -2661,7 +3164,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nCancel mid-compact.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nCancel mid-compact.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		const annotationState: PlanReviewAnnotationState = {
@@ -2704,7 +3210,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nFail mid-compact.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nFail mid-compact.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -2735,7 +3244,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nQueue race.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nQueue race.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -2785,7 +3297,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nBody.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nBody.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
@@ -2836,7 +3351,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nBody.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nBody.\n\n## Todo\n\n- [ ] Implement the plan and confirm the result.\n- [ ] Run the specified verification and confirm it passes.",
+		);
 		mode.planModeEnabled = true;
 		mode.planModePlanFilePath = planFilePath;
 		vi.spyOn(mode, "showPlanReview").mockResolvedValue("execute");
@@ -2859,7 +3377,10 @@ describe("InteractiveMode plan review rendering", () => {
 			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 			getSessionId: () => session.sessionManager.getSessionId(),
 		});
-		await Bun.write(resolvedPlanPath, "# Plan\n\nKeep editing this artifact.");
+		await Bun.write(
+			resolvedPlanPath,
+			"# Plan\n\nKeep editing this artifact.\n\n## Todo\n- [ ] Implement the plan and verify the result.",
+		);
 
 		await mode.handlePlanModeCommand();
 		expect(session.getPlanModeState()?.planFilePath).toBe(planFilePath);
@@ -2877,6 +3398,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(mode.planModeEnabled).toBe(false);
 		expect(session.getPlanReferencePath()).toBe(planFilePath);
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handleGoalModeCommand("drop");
 
 		await mode.handlePlanModeCommand();
 		expect(session.getPlanModeState()).toMatchObject({

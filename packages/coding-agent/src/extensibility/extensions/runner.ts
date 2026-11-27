@@ -652,6 +652,7 @@ export class ExtensionRunner {
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
+	#todoDeliveryTails = new Map<Extension, Promise<void>>();
 	#initialized = false;
 	/** Full load order, captured on the first {@link setSuspendedExtensions} call. */
 	#loadOrder: Extension[] | undefined;
@@ -2230,7 +2231,9 @@ export class ExtensionRunner {
 				const handlers = ext.handlers.get(event.type);
 				if (!handlers || handlers.length === 0) continue;
 				const turn = turns?.get(ext);
-				if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline, signal)) && !signal?.aborted) {
+				// Todo delivery waits only for earlier todo notifications, whose handlers still time out.
+				if (event.type === "todo_committed" && turn?.ready) await turn.ready;
+				else if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline, signal)) && !signal?.aborted) {
 					logger.warn("Extension still handling an earlier event; delivering out of order", {
 						extensionPath: ext.path,
 						event: event.type,
@@ -2309,24 +2312,29 @@ export class ExtensionRunner {
 	 * that handler may be awaiting them (`ctx.newSession()` from `agent_end`),
 	 * and queueing them behind it, or behind a later extension still waiting
 	 * for it, would deadlock until the handler timeout.
+	 *
+	 * Detached todo notifications have their own tail: they must not wait for
+	 * lifecycle observers or overtake earlier commits.
 	 */
 	#reserveDeliveryTurns(
 		extensions: readonly Extension[],
 		type: string,
 		timeoutMs: number,
 	): Map<Extension, DeliveryTurn> | undefined {
+		const todo = type === "todo_committed";
 		const scope = this.#toolRegistrationScope.getStore();
-		if (scope && !scope.closed) return undefined;
+		if (scope && !scope.closed && !todo) return undefined;
+		const tails = todo ? this.#todoDeliveryTails : this.#deliveryTails;
 		const deadline = performance.now() + timeoutMs;
 		let turns: Map<Extension, DeliveryTurn> | undefined;
 		for (const ext of extensions) {
 			if (!ext.handlers.get(type)?.length) continue;
-			const ready = this.#deliveryTails.get(ext);
+			const ready = tails.get(ext);
 			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#deliveryTails.set(ext, promise);
+			tails.set(ext, promise);
 			const release = () => {
 				resolve();
-				if (this.#deliveryTails.get(ext) === promise) this.#deliveryTails.delete(ext);
+				if (tails.get(ext) === promise) tails.delete(ext);
 			};
 			turns ??= new Map();
 			turns.set(ext, { ready, deadline, release });
@@ -2873,7 +2881,8 @@ export class ExtensionRunner {
 	): Promise<BeforeSubagentSpawnEventResult | undefined> {
 		if (!this.hasHandlers("before_subagent_spawn")) return undefined;
 		const ctx = this.createContext();
-		let chosen: Pick<BeforeSubagentSpawnEventResult, "model" | "note"> | undefined;
+		let chosen: Pick<BeforeSubagentSpawnEventResult, "model" | "note" | "enforceExactModel"> | undefined;
+		const authorizations: Array<() => void> = [];
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_subagent_spawn");
@@ -2886,16 +2895,33 @@ export class ExtensionRunner {
 					ctx,
 					ext,
 					extensionHandlerTimeoutMs,
-					undefined,
+					event.standalone
+						? () => ({ block: true, reason: "Subagent routing handler failed or timed out." })
+						: undefined,
 					signal,
 				);
 				if (!handlerResult) continue;
 				const result = handlerResult as BeforeSubagentSpawnEventResult;
 				if (result.block) return result;
-				if (result.model !== undefined) chosen = { model: result.model, note: result.note };
+				if (result.assertAuthorization) authorizations.push(result.assertAuthorization);
+				if (result.model !== undefined) {
+					if (chosen?.enforceExactModel || (result.enforceExactModel && chosen?.model !== undefined))
+						return { block: true, reason: "Conflicting subagent model routing handlers." };
+					chosen = { model: result.model, note: result.note, enforceExactModel: result.enforceExactModel };
+				} else if (result.enforceExactModel) {
+					return { block: true, reason: "Automatic subagent routing did not select a model." };
+				}
 			}
 		}
+		if (signal?.aborted) return { block: true, reason: "Subagent routing was cancelled." };
 
-		return chosen;
+		return authorizations.length
+			? {
+					...chosen,
+					assertAuthorization: () => {
+						for (const authorize of authorizations) authorize();
+					},
+				}
+			: chosen;
 	}
 }

@@ -564,6 +564,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolName: this.tool.name,
 					toolCallId,
 					...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+					programmatic: context?.programmatic,
 					input: normalizeToolEventInput(
 						this.tool.name,
 						resolveToolEventInput(this.tool, toolEventArgs(effectiveParams, context)),

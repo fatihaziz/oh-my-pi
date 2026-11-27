@@ -17,6 +17,7 @@ import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
 import { isDropdown, OTHER_ROW, type HtmlFormModel, type TextBox } from "./model";
 import type { MediaState } from "./media";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
@@ -411,10 +412,19 @@ function Group(
 
 function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
 	const model = props.model;
+	const stop = props.remaining !== undefined && (
+		<ActionButton
+			id="stop-countdown"
+			label="Stop timer"
+			title="Keep the form open without auto-answer"
+			keys={actionKbd("app.ask.stopCountdown", "f8")}
+		/>
+	);
 	if (model.note())
 		return (
 			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
 				<text role="omp.ask.note" text={noteEditHint(model)} />
+				{stop}
 				<ActionButton
 					id="cancel"
 					label="Keep"
@@ -448,6 +458,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				/>
 			) : null}
 			<spacer grow={1} />
+			{stop}
 			<ActionButton id="cancel" label="Cancel" title="Cancel" />
 			{noteKeys ? (
 				<ActionButton
@@ -491,21 +502,21 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 	const timeout = props.timeout;
 	const now = props.now ?? (() => Date.now());
 	const deadline = signal(timeout === undefined ? undefined : untrack(now) + timeout);
-	const timedOut = signal(false);
+	model.countdownActive.set(timeout !== undefined);
 	const remaining = (): number | undefined => {
 		const end = deadline();
-		return end === undefined || timedOut() ? undefined : Math.max(0, end - now());
+		return end === undefined || !model.countdownActive() ? undefined : Math.max(0, end - now());
 	};
 	effect(() => {
 		const left = remaining();
 		if (left !== undefined && left <= 0)
 			untrack(() => {
-				timedOut.set(true);
+				model.stopCountdown();
 				model.timeout();
 			});
 	});
 	const restart = (): void => {
-		if (timeout !== undefined && !untrack(timedOut)) deadline.set(untrack(now) + timeout);
+		if (timeout !== undefined && model.countdownActive.peek()) deadline.set(untrack(now) + timeout);
 	};
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
@@ -524,6 +535,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			reveal="start"
 			term={look}
 			onKey={key => {
+				if (getKeybindings().matches(key, "app.ask.stopCountdown")) return model.stopCountdown();
 				restart();
 				return model.key(key);
 			}}
@@ -532,6 +544,10 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 				return true;
 			}}
 			onAction={(act, event) => {
+				if (act === "stop-countdown") {
+					model.stopCountdown();
+					return;
+				}
 				restart();
 				model.action(act, event.key);
 			}}

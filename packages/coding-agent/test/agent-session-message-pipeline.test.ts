@@ -2675,12 +2675,14 @@ describe("AgentSession message pipeline", () => {
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("fixture-key");
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
 			modelRegistry,
+			getApiKey: async () => "fixture-key",
 			settings: Settings.isolated({
 				"compaction.enabled": false,
 				"bash.autoBackground.enabled": false,
@@ -2701,8 +2703,14 @@ describe("AgentSession message pipeline", () => {
 		});
 		try {
 			await session.sendUserMessage("run it");
+			await session.waitForIdle();
 
-			expect(contexts).toHaveLength(2);
+			if (contexts.length !== 2) {
+				const replies = session.agent.state.messages
+					.filter(message => message.role === "assistant")
+					.map(message => ({ reason: message.stopReason, error: message.errorMessage }));
+				throw new Error(`Expected two provider requests, got ${contexts.length}: ${JSON.stringify(replies)}`);
+			}
 			const expected = [
 				{
 					type: "text" as const,
@@ -2793,12 +2801,14 @@ describe("AgentSession message pipeline", () => {
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("fixture-key");
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
 			modelRegistry,
+			getApiKey: async () => "fixture-key",
 			settings: Settings.isolated({
 				"compaction.enabled": false,
 				"bash.autoBackground.enabled": false,
@@ -2819,6 +2829,7 @@ describe("AgentSession message pipeline", () => {
 		});
 		try {
 			await session.sendUserMessage("run it");
+			await session.waitForIdle();
 
 			expect(invokeToolPresent).toBe(true);
 			expect(addAdditionalContextPresent).toBe(true);
@@ -2895,12 +2906,14 @@ describe("AgentSession message pipeline", () => {
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("fixture-key");
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
 			modelRegistry,
+			getApiKey: async () => "fixture-key",
 			settings: Settings.isolated({
 				"compaction.enabled": false,
 				"tools.commands": false,
@@ -2920,6 +2933,7 @@ describe("AgentSession message pipeline", () => {
 		});
 		try {
 			await session.sendUserMessage("search");
+			await session.waitForIdle();
 
 			expect(customInvoked).toBe(true);
 			const toolResult = session.agent.state.messages.find(message => message.role === "toolResult");

@@ -170,6 +170,7 @@ export class HtmlFormModel {
 	readonly dropdown = signal<number | undefined>(undefined);
 	readonly note = signal<NoteDraft | undefined>(undefined);
 	readonly hidden = signal(false);
+	readonly countdownActive = signal(false);
 	/**
 	 * Where the highlighted row sits when the open group is taller than the
 	 * card: on top, or on the bottom after Up at the very first row (showing
@@ -566,6 +567,12 @@ export class HtmlFormModel {
 	cancel(): void {
 		this.#submitAfterPastes = false;
 		this.#callbacks.onCancel();
+	}
+
+	stopCountdown(): boolean {
+		if (!this.countdownActive.peek()) return false;
+		this.countdownActive.set(false);
+		return true;
 	}
 
 	timeout(): void {

@@ -556,8 +556,8 @@ export class PlanReviewModel {
 		if (hasFeedback === this.hasFeedback) return;
 		this.hasFeedback = hasFeedback;
 		if (!this.refine) return;
-		// Refine arrives preselected; when it leaves, the cursor keeps its option.
-		this.selected = hasFeedback ? 0 : this.#coerce(Math.max(0, this.selected - 1));
+		if (hasFeedback) this.selected = 0;
+		else if (this.selected <= this.choices.length) this.selected = this.#coerce(this.selected - 1);
 		this.hovered = undefined;
 	}
 
@@ -639,11 +639,12 @@ export class PlanReviewModel {
 
 	// ─── Options ────────────────────────────────────────────────────────────
 
-	/** The option rows: Refine (while the plan has feedback), the approval choices, Save. */
+	/** Refine leads with feedback; otherwise it follows the approval choices. */
 	entries(): PlanOption[] {
 		const entries: PlanOption[] = [];
 		if (this.hasFeedback && this.refine) entries.push({ kind: "refine", ...this.refine });
 		for (const choice of this.choices) entries.push({ kind: "approve", choice });
+		if (!this.hasFeedback && this.refine) entries.push({ kind: "refine", ...this.refine });
 		if (this.callbacks.onSave) entries.push({ kind: "save" });
 		return entries;
 	}
@@ -821,6 +822,10 @@ export class PlanReviewModel {
 		}
 		if (this.#isCancel(id)) {
 			this.#cancel();
+			return true;
+		}
+		if (text === "r" && this.refine) {
+			this.#commit(this.refine.id, this.refine.label);
 			return true;
 		}
 		// List keys follow the selector bindings (`tui.select.*`).
@@ -1269,7 +1274,7 @@ export class PlanReviewModel {
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
 			if (choice) this.#commit(choice.id, choice.label);
 		} else if (act === "refine") {
-			if (this.hasFeedback && this.refine) this.#commit(this.refine.id, this.refine.label);
+			if (this.refine) this.#commit(this.refine.id, this.refine.label);
 		} else if (act === "save") this.callbacks.onSave?.(this.content());
 		else if (act === "cancel") this.#cancel();
 		this.touch();

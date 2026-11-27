@@ -222,7 +222,10 @@ function dialogHeight(theme: Theme, model: AskDialogModel, width: number, termin
 }
 
 function title(model: AskDialogModel): string {
-	const head = model.remaining === undefined ? "Ask" : `Ask (${model.remaining}s)`;
+	const head =
+		model.remaining === undefined
+			? "Ask"
+			: `Ask (${model.remaining}s · ${bindingGlyph("app.ask.stopCountdown", "f8")} stop timer)`;
 	const total = model.questions.length;
 	if (total < 2) return head;
 	const answered = model.questions.filter((_, index) => model.answered(index)).length;

@@ -133,7 +133,7 @@ panelSuite({
 		bindCaptureCancel();
 		const suggested = signal(caseName === "typing" ? "/home/me/plans/2026-11-23-refactor-the-thing.md" : "");
 		return {
-			view: () => <PlanSave suggestedPath={suggested} onDone={noop} />,
+			view: () => <PlanSave suggestedPath={suggested} onSave={async path => path} onDone={noop} />,
 			focus: d => d.find("input"),
 			steps: {
 				suggest: () => suggested.set("/tmp/other-路径.md"),

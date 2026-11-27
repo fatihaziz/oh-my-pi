@@ -11,6 +11,7 @@ import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	isRecord,
@@ -59,7 +60,8 @@ import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { PreparedExtension } from "../extensibility/extensions/types";
+import type { ExtensionUIContext, PreparedExtension } from "../extensibility/extensions/types";
+import { runAgyWorker } from "./agy-acp";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
@@ -150,6 +152,7 @@ import {
 	type StructuredSubagentSchemaMode,
 	type StructuredSubagentSchemaSource,
 	type TaskToolDetails,
+	type TaskModelRequirements,
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
@@ -160,6 +163,7 @@ import {
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 	cfgTaskMaxEffort,
+	perCallModelEnabled,
 	cfgTaskSoftRequestBudgetNotice,
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
@@ -460,6 +464,7 @@ export interface ExecutorOptions {
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
 	worktree?: string;
+	acpUI?: Pick<ExtensionUIContext, "select" | "input">;
 	agent: AgentDefinition;
 	task: string;
 	/**
@@ -508,6 +513,9 @@ export interface ExecutorOptions {
 	journalTaskLabel?: CompletionJournal;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** Live authorization re-checked before the child's model is dispatched. */
+	assertSpawnAuthorization?: () => void;
+	requirements?: TaskModelRequirements;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
@@ -4681,6 +4689,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	options.assertSpawnAuthorization?.();
+	if (options.agent.name === "agy-acp") return runAgyWorker(options);
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -5024,6 +5034,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
 				);
 			}
+			if (options.perCallModelGrants?.standaloneSelector !== undefined && authFallbackUsed) {
+				throw new PerCallModelError(
+					"The requested standalone model has no available credentials; fallback is forbidden.",
+				);
+			}
+			if (
+				options.perCallModelGrants?.standaloneSelector !== undefined &&
+				model &&
+				(!model.input.includes("text") || model.supportsTools === false)
+			) {
+				throw new PerCallModelError("The requested standalone model must support text input and tools.");
+			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,
@@ -5103,6 +5125,22 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
 					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, spawnEffortCeiling)
 					: resolvedThinkingLevel;
+			if (options.perCallModelGrants?.standaloneSelector !== undefined) {
+				if (
+					!model ||
+					!explicitThinkingLevel ||
+					!resolvedThinkingLevel ||
+					resolvedThinkingLevel === AUTO_THINKING ||
+					explicitLevel !== resolvedThinkingLevel ||
+					(resolvedThinkingLevel === "off"
+						? !!model.thinking?.requiresEffort
+						: !getSupportedEfforts(model).some(level => level === resolvedThinkingLevel))
+				) {
+					throw new PerCallModelError(
+						"The requested standalone model must include a supported effort within task.maxEffort.",
+					);
+				}
+			}
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
 				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
@@ -5262,15 +5300,35 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
-								assertDispatchModel: (dispatchModel: Model) => {
+								assertDispatchModel: (dispatchModel: Model, streamOptions) => {
 									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
 										throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 									}
-									if (perCallModelGrants) {
-										assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
-										if (spawnEffortCeiling)
-											assertModelSupportsEffortCeiling(dispatchModel, spawnEffortCeiling);
+									if (!perCallModelGrants) return;
+									assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
+									if (perCallModelGrants.standaloneSelector !== undefined) {
+										const kind = perCallModelGrants.standaloneInvocationKind;
+										const ceiling = perCallModelGrants.automaticSelection
+											? spawnEffortCeiling!
+											: cfgTaskMaxEffort.get(settings);
+										const changed =
+											effectiveThinkingLevel === "off"
+												? dispatchModel.reasoning && streamOptions?.disableReasoning !== true
+												: streamOptions?.reasoning !== effectiveThinkingLevel;
+										if (
+											!kind ||
+											(!perCallModelGrants.automaticSelection && !perCallModelEnabled(settings, kind)) ||
+											effectiveThinkingLevel === AUTO_THINKING ||
+											changed ||
+											clampThinkingLevelToCeiling(dispatchModel, effectiveThinkingLevel, ceiling) !==
+												effectiveThinkingLevel
+										) {
+											throw new PerCallModelError(
+												"The standalone worker's model authorization or effort was revoked.",
+											);
+										}
 									}
+									if (spawnEffortCeiling) assertModelSupportsEffortCeiling(dispatchModel, spawnEffortCeiling);
 								},
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
@@ -5376,6 +5434,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				if (options.perCallModelGrants) {
+					if (!session.model) throw new PerCallModelError("The worker session has no approved model.");
+					assertPerCallModelApproved(session.model, options.perCallModelGrants, modelRegistry);
+				}
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -5521,6 +5583,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
 							perCallModelIdentity: formatModelStringWithRouting(session.model!),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
+							perCallStandaloneSelector: perCallModelGrants.standaloneSelector,
+							perCallStandaloneInvocationKind: perCallModelGrants.standaloneInvocationKind,
+							...(perCallModelGrants.standaloneSelector !== undefined
+								? {
+										standaloneAssignment: options.assignment,
+										standaloneContext: options.context,
+										standaloneRequirements: options.requirements,
+										standaloneAutomaticSelection: perCallModelGrants.automaticSelection === true,
+										standaloneDispatchId: id,
+									}
+								: {}),
 						}
 					: {}),
 				// Deferred model resolution installs this role inside createAgentSession,
