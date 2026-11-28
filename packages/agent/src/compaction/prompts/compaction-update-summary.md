@@ -1,55 +1,60 @@
-Update the existing execution brief in <previous-summary> tags from the new messages above. The brief lets another LLM resume this task from a fresh context; it is a handoff of work still to perform, not a narrative of what happened.
+Update the existing execution brief in <previous-summary> tags from the new messages above. It is a selection of facts that change what the next model does, not a narrative. Include a new fact only if it changes what the next model does; omit repetition and prose about the conversation.
 
 MUST:
-- preserve all previous-brief information; add new progress, decisions, and context.
-- Progress: move completed "In Progress" items to "Done".
-- Goal: keep the verbatim or near-verbatim original task; do not paraphrase it away.
-- Plan: preserve and refine the decomposed, ordered plan for finishing the task.
-- Definition of Done: preserve the completion requirements; add any newly stated ones.
-- update "Next Steps" for completed work; the first step is where the next model resumes.
+- Preserve every previous Goal, Plan item, Definition-of-Done requirement, and Artifact. Remove only duplicated prose; never remove one of those items.
+- Goal: keep the current task verbatim. When a new user message changes it, replace the affected part with that message's exact wording; do not merely append another goal. List every active task.
+- Plan: preserve and refine the ordered plan; mark completed steps without dropping the constraints they established.
+- Definition of Done: preserve every requirement; add newly stated ones.
+- Artifacts: preserve every artifact and pointer; add new ones; update a pointer when the artifact moves.
+- Progress: move completed "In Progress" items to "Done" only when the result still constrains the remaining work; otherwise drop them.
+- Next Steps: update from the new messages; the first step is where the next model resumes.
+- Open Questions: preserve the latest unanswered question/request verbatim; replace it when answered.
 - preserve exact file paths, function names, error messages, and repository state changes.
-- MAY remove irrelevant content.
-- If new messages end with an unanswered user question/request: add it to Critical Context; replace any previous pending question if answered.
 - output only the structured brief; NEVER extra text.
-- keep it concise; favor pointers over copied logs or file bodies.
-- Code maintains `<read-files>`, `<modified-files>`, and `<ledger>`; focus on intent, decisions, findings, failed approaches, and next steps.
+- keep it concise; favor complete short artifacts and exact pointers over copied logs or file bodies.
+- Code maintains `<read-files>`, `<modified-files>`, and `<ledger>`; do not duplicate them.
 
-Format (omit inapplicable sections):
+Budget priority: preserve Goal, Plan, Definition of Done, and Artifacts first; drop history before any of those.
+
+Format (omit a section only when it has no future-relevant content):
 
 ## Goal
-[Preserve the verbatim task; add new goals only if the task expanded]
+- [Preserve the current task verbatim; apply later user corrections exactly]
 
-## Constraints & Preferences
-- [Preserve existing; add new ones discovered]
+## Plan
+- [Preserve and refine the ordered plan]
+
+## Definition of Done
+- [Preserve every completion requirement; add newly stated ones]
+
+## Artifacts
+- [Preserve every artifact and pointer; add new ones; update moved pointers]
 
 ## Progress
 
 ### Done
-- [x] [Include previously done and newly completed items]
+- [x] [Completed work that still constrains the remaining work]
 
 ### In Progress
-- [ ] [Current work and exact stopping point, updated from the new messages]
+- [ ] [Current occupation, intentions, and exact stopping point]
 
 ### Blocked
-- [Current blockers, remove if resolved]
-
-## Plan
-- [Preserved and refined decomposed plan for finishing the task]
-
-## Definition of Done
-- [Preserved completion requirements, with any newly stated ones]
-
-## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
-
-## Approaches that failed
-- [Preserve earlier failed approaches and add new ones]
+- [Blockers that change the next action]
 
 ## Next Steps
-1. [Update based on current state]
+1. [Updated next actions; the first is where the next model resumes]
+
+## Open Questions
+- [Latest unanswered question/request verbatim; omit when none]
+
+## Constraints & Preferences
+- [Only constraints that still constrain future actions]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale; only decisions that constrain future actions]
+
+## Approaches that failed
+- [Only failed approaches that must not be repeated]
 
 ## Critical Context
-- [Preserve important context; add new if needed; include pointers to retrievable artifacts]
-
-## Additional Notes
-[Other important info not fitting above]
+- [Remaining data, errors, paths, and pointers not already carried above]
