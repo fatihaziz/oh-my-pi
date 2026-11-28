@@ -127,6 +127,24 @@ export const cfgCompactionExperimentalContextManagement = register({
 	},
 });
 
+/**
+ * Semantic-state mode: after a turn whose model updated the notebook, start a
+ * notebook-backed boundary so the next turn reads the state, not the whole
+ * history. The model's window is unchanged; only the carried context differs.
+ */
+export const cfgCompactionSemanticState = register({
+	id: "compaction.semanticState",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Semantic-state boundaries",
+		description:
+			"After a turn that updates context_notes, start a fresh context from the notebook. Turns without a notebook update keep the accumulated history.",
+	},
+});
+
 export const cfgCompactionMidTurnEnabled = register({
 	id: "compaction.midTurnEnabled",
 	type: "boolean",

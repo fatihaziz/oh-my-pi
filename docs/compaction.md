@@ -190,6 +190,13 @@ section, replacing the previous one. Notebook text written through
 `context_notes` is preserved; the auto section is trimmed to the 16 KiB limit,
 and the write is skipped when the remaining space is too small rather than
 shrinking the rest of the notebook.
+
+Semantic-state mode (`compaction.semanticState`) starts a notebook-backed
+boundary after a normal turn whose model wrote the notebook after the latest
+user message. The model's context window and compaction thresholds stay
+unchanged; the boundary carries the notebook and the recent kept units instead
+of the accumulated history. A turn without a model-written notebook update is
+not reset, and the automatic compaction mirror never counts as a state update.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
   retains complete recent tool-call/result units and the notebook without calling
   a summarization model. Near the automatic threshold, the model receives a

@@ -147,6 +147,8 @@ import {
 	getContextNotes,
 	mergeCompactionNote,
 } from "./context-notes";
+import { cfgCompactionSemanticState } from "./context-settings";
+import { hasFreshSemanticState, lastUserMessageIndex } from "./semantic-state";
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
 
@@ -3536,6 +3538,25 @@ export class SessionMaintenance {
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
+		if (
+			assistantMessage.stopReason === "stop" &&
+			cfgCompactionSemanticState.get(this.#host.settings) === true &&
+			this.#usesExperimentalContextManagement() &&
+			this.#model
+		) {
+			const branch = this.#host.sessionManager.getBranch();
+			const userIndex = lastUserMessageIndex(branch);
+			if (
+				userIndex !== -1 &&
+				hasFreshSemanticState(branch, userIndex) &&
+				prepareCompaction(branch, this.#compactionSettings, this.#model, this.#tokenizer)
+			) {
+				return await this.runAutoCompaction("threshold", false, {
+					explicitNewContextRequest: true,
+					autoContinue: false,
+				});
+			}
+		}
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		const generation = this.#host.promptGeneration();
 		// A delivered turn means the incomplete-recovery loop broke through: clear
