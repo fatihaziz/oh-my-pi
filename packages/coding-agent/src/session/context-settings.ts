@@ -322,16 +322,26 @@ export const cfgCompactionKeepRecentTokens = register({
 });
 
 /**
- * Retained-context share of the active model's context window. When set in
- * (0, 100], `resolveModelCompactionSettings` keeps that percent of the window
- * verbatim instead of the fixed {@link cfgCompactionKeepRecentTokens} count,
- * applying the same count to `v2RetainedMessageBudget`.
- * `compaction.modelThresholds` still decides where compaction triggers.
+ * Opt-in share of the active model's context window kept as recent history
+ * instead of the fixed {@link cfgCompactionKeepRecentTokens} count. `-1`
+ * (default) disables it; `(0, 100]` makes `resolveModelCompactionSettings`
+ * use that percent of the window (rounded, at least 1 token) for both
+ * `keepRecentTokens` and `v2RetainedMessageBudget`. This is a target for the
+ * retained recent-history budget, not the whole post-compaction context: the
+ * system prompt and summary still take space, and turn boundaries and the
+ * recovery-band safety cap can keep less. `compaction.modelThresholds` alone
+ * decides where compaction triggers.
  */
 export const cfgCompactionRetainedPercent = register({
 	id: "compaction.retainedPercent",
 	type: "number",
 	default: -1,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || (raw !== -1 && (raw <= 0 || raw > 100))) {
+			throw new Error("compaction.retainedPercent must be -1 (disabled) or a finite percentage in (0, 100]");
+		}
+	},
 });
 
 export const cfgCompactionAutoContinue = register({ id: "compaction.autoContinue", type: "boolean", default: true });

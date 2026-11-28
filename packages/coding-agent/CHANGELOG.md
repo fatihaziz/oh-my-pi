@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in `compaction.retainedPercent`: a percentage of the active model's context window kept as recent history, and applied to the v2 retained-message budget, instead of the fixed `compaction.keepRecentTokens`. `-1` keeps the previous behavior. The percentage is a recent-history target; whole-turn boundaries and the compaction recovery band can retain less, and system-prompt/summary tokens are not part of it.
+
 ## [19.2.1] - 2026-11-25
 
 ### Breaking Changes

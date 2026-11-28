@@ -23,10 +23,15 @@ import {
 	cfgExtendedContext,
 } from "./context-settings";
 
-/** The compaction policy in force for `model`: the configured policy with its `compaction.modelThresholds` entry and retained-context share applied. */
+/**
+ * The compaction policy in force for `model`: the configured policy with its
+ * `compaction.modelThresholds` entry and `compaction.retainedPercent` share
+ * applied. The share sets the recent-history budget only; the trigger still
+ * comes from the threshold policy.
+ */
 export function resolveModelCompactionSettings(
 	scope: ScopeLike,
-	model: { provider: string; id: string; contextWindow?: number } | null | undefined,
+	model: { provider: string; id: string; contextWindow?: number | null } | null | undefined,
 ): CompactionSettings {
 	const thresholds = cfgCompactionModelThresholdsEnabled.get(scope)
 		? cfgCompactionModelThresholds.get(scope)
@@ -35,17 +40,40 @@ export function resolveModelCompactionSettings(
 	return applyRetainedPercent(configured, cfgCompactionRetainedPercent.get(scope), model?.contextWindow);
 }
 
-/** Keep `percent`% of the window verbatim; an unset or out-of-range share, or an unknown window, keeps the configured counts. */
+/**
+ * Resolved retained shares of one compaction snapshot. The share is a separate
+ * setting and the window varies by model, so the key carries both; like
+ * {@link applyModelCompactionThreshold}'s cache, this keeps the hot path from
+ * copying the policy on every read.
+ */
+const retainedShares = new WeakMap<object, { percent: number; window: number; applied: CompactionSettings }[]>();
+
+/**
+ * Keep `percent`% of the finite, positive `contextWindow` (rounded, at least
+ * one token) as the recent-history budget. Disabled, out-of-range, or unknown
+ * shares keep the configured counts untouched.
+ */
 function applyRetainedPercent(
 	settings: CompactionSettings,
 	percent: number,
-	contextWindow: number | undefined,
+	contextWindow: number | null | undefined,
 ): CompactionSettings {
-	if (!Number.isFinite(percent) || percent <= 0 || percent > 100 || !contextWindow || contextWindow <= 0) {
+	if (!Number.isFinite(percent) || percent <= 0 || percent > 100) return settings;
+	if (contextWindow === undefined || contextWindow === null || !Number.isFinite(contextWindow) || contextWindow <= 0) {
 		return settings;
 	}
-	const tokens = Math.max(1, Math.min(Math.round(contextWindow), Math.round((contextWindow * percent) / 100)));
-	return { ...settings, keepRecentTokens: tokens, v2RetainedMessageBudget: tokens };
+	let shares = retainedShares.get(settings);
+	if (!shares) {
+		shares = [];
+		retainedShares.set(settings, shares);
+	}
+	for (const share of shares) {
+		if (share.percent === percent && share.window === contextWindow) return share.applied;
+	}
+	const tokens = Math.max(1, Math.round((contextWindow / 100) * percent));
+	const applied = { ...settings, keepRecentTokens: tokens, v2RetainedMessageBudget: tokens };
+	shares.push({ percent, window: contextWindow, applied });
+	return applied;
 }
 
 /** Where auto-compaction triggers for `model` and which setting decides it, for the model hub preview. */

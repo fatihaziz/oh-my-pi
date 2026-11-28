@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
+import { prepareCompaction, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getProjectAgentDir } from "@oh-my-pi/pi-utils";
 import {
@@ -11,7 +11,11 @@ import {
 	validateAgentCompactionThresholdOverrides,
 } from "@oh-my-pi/pi-coding-agent/config/compaction-threshold";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgCompactionModelThresholds } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionModelThresholds,
+	cfgCompactionRetainedPercent,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	describeModelCompactionPoint,
 	planModelCompactionPoint,
@@ -370,43 +374,141 @@ describe("compaction.modelThresholds", () => {
 });
 
 describe("compaction.retainedPercent", () => {
-	it("keeps the configured share of each model's window instead of a fixed count", () => {
+	it("derives both retained budgets from the active window across a model switch", () => {
 		const settings = Settings.isolated({
 			"compaction.retainedPercent": 17,
-			"compaction.keepRecentTokens": 170000,
-			"compaction.v2RetainedMessageBudget": 170000,
+			"compaction.keepRecentTokens": 12_000,
+			"compaction.v2RetainedMessageBudget": 12_000,
 		});
-		expect(
-			resolveModelCompactionSettings(settings, { provider: "deepseek", id: "v4", contextWindow: 1_000_000 }),
-		).toMatchObject({ keepRecentTokens: 170_000, v2RetainedMessageBudget: 170_000 });
-		expect(
-			resolveModelCompactionSettings(settings, { provider: "tencent", id: "hy4", contextWindow: 1_048_576 }),
-		).toMatchObject({ keepRecentTokens: 178_258, v2RetainedMessageBudget: 178_258 });
-		expect(
-			resolveModelCompactionSettings(settings, {
-				provider: "openai-codex",
-				id: "gpt-6.2-sol",
-				contextWindow: 922_000,
-			}),
-		).toMatchObject({ keepRecentTokens: 156_740, v2RetainedMessageBudget: 156_740 });
+		const resolved = (contextWindow?: number) =>
+			resolveModelCompactionSettings(settings, { provider: "deepseek", id: "v4", contextWindow });
+		expect(resolved(200_000)).toMatchObject({ keepRecentTokens: 34_000, v2RetainedMessageBudget: 34_000 });
+		expect(resolved(1_000_000)).toMatchObject({ keepRecentTokens: 170_000, v2RetainedMessageBudget: 170_000 });
+		expect(resolved(1_048_576)).toMatchObject({ keepRecentTokens: 178_258, v2RetainedMessageBudget: 178_258 });
+		expect(resolved(922_000)).toMatchObject({ keepRecentTokens: 156_740, v2RetainedMessageBudget: 156_740 });
+		// Nearest integer, never below one token.
+		expect(resolved(200_003).keepRecentTokens).toBe(34_001);
+		expect(resolved(3).keepRecentTokens).toBe(1);
+
+		// The share is a retained-budget target, not a trigger: per-model triggers stay put.
+		const model = { provider: "deepseek", id: "v4", contextWindow: 200_000 };
+		const noShare = Settings.isolated({ "compaction.keepRecentTokens": 12_000 });
+		expect(resolveThresholdTokens(200_000, resolved(200_000))).toBe(
+			resolveThresholdTokens(200_000, resolveModelCompactionSettings(noShare, model)),
+		);
 	});
 
-	it("leaves the fixed counts alone when the share is unset, out of range, or the window is unknown", () => {
-		const configured = {
-			"compaction.keepRecentTokens": 125_829,
-			"compaction.v2RetainedMessageBudget": 125_829,
-		};
-		const model = { provider: "deepseek", id: "v4", contextWindow: 1_000_000 };
-		for (const percent of [-1, 0, 101]) {
-			const settings = Settings.isolated({ ...configured, "compaction.retainedPercent": percent });
-			expect(resolveModelCompactionSettings(settings, model)).toMatchObject({ keepRecentTokens: 125_829 });
+	it("reuses the resolved policy while the snapshot, share, and window are unchanged", () => {
+		const settings = Settings.isolated({ "compaction.retainedPercent": 17 });
+		const model = { provider: "deepseek", id: "v4", contextWindow: 200_000 };
+		expect(resolveModelCompactionSettings(settings, model)).toBe(resolveModelCompactionSettings(settings, model));
+	});
+
+	it("keeps the configured counts when disabled or when the window is unknown or not finite", () => {
+		const configured = { "compaction.keepRecentTokens": 125_829, "compaction.v2RetainedMessageBudget": 125_829 };
+		for (const model of [
+			{ provider: "deepseek", id: "v4" },
+			{ provider: "deepseek", id: "v4", contextWindow: 0 },
+			{ provider: "deepseek", id: "v4", contextWindow: Number.NaN },
+			{ provider: "deepseek", id: "v4", contextWindow: Number.POSITIVE_INFINITY },
+		]) {
+			expect(resolveModelCompactionSettings(Settings.isolated(configured), model)).toMatchObject({
+				keepRecentTokens: 125_829,
+				v2RetainedMessageBudget: 125_829,
+			});
 		}
-		expect(resolveModelCompactionSettings(Settings.isolated(configured), model)).toMatchObject({
-			keepRecentTokens: 125_829,
+		const off = Settings.isolated({ ...configured, "compaction.retainedPercent": -1 });
+		expect(
+			resolveModelCompactionSettings(off, { provider: "deepseek", id: "v4", contextWindow: 1_000_000 }),
+		).toMatchObject({ keepRecentTokens: 125_829, v2RetainedMessageBudget: 125_829 });
+	});
+
+	it("rejects nonsensical shares at the settings boundary", () => {
+		for (const percent of [0, -2, 100.1, Number.NaN, Number.POSITIVE_INFINITY, "17"]) {
+			expect(() => Settings.isolated({ "compaction.retainedPercent": percent })).toThrow(
+				"compaction.retainedPercent",
+			);
+			expect(() => cfgCompactionRetainedPercent.set(Settings.isolated(), percent as never)).toThrow(
+				"compaction.retainedPercent",
+			);
+		}
+		const settings = Settings.isolated();
+		cfgCompactionRetainedPercent.set(settings, 17);
+		expect(cfgCompactionRetainedPercent.get(settings)).toBe(17);
+		expect(() => cfgCompactionRetainedPercent.set(settings, 0)).toThrow("compaction.retainedPercent");
+		expect(cfgCompactionRetainedPercent.get(settings)).toBe(17);
+	});
+
+	it("leaves per-model triggers and per-agent overrides independent of the share", () => {
+		const model = { provider: "deepseek", id: "v4", contextWindow: 200_000 };
+		const root = Settings.isolated({
+			"compaction.retainedPercent": 17,
+			"compaction.thresholdPercent": 80,
+			"compaction.modelThresholds": { "deepseek/*": 90_000 },
 		});
-		const shareOnly = Settings.isolated({ ...configured, "compaction.retainedPercent": 17 });
-		expect(resolveModelCompactionSettings(shareOnly, { provider: "deepseek", id: "v4" })).toMatchObject({
-			keepRecentTokens: 125_829,
-		});
+		const rootSettings = resolveModelCompactionSettings(root, model);
+		expect(rootSettings).toMatchObject({ baseWindowTokens: 90_000, keepRecentTokens: 34_000 });
+		expect(resolveThresholdTokens(200_000, rootSettings)).toBe(72_000);
+
+		const agent = createSubagentSettings(
+			root,
+			compactionThresholdSettings({ thresholdPercent: 50, thresholdTokens: -1 }),
+		);
+		const agentSettings = resolveModelCompactionSettings(agent, model);
+		expect(agentSettings).toMatchObject({ thresholdPercent: 50, keepRecentTokens: 34_000 });
+		expect(agentSettings.baseWindowTokens).toBeUndefined();
+		expect(resolveThresholdTokens(200_000, agentSettings)).toBe(100_000);
+	});
+
+	it("carries the resolved share into the retained tail compaction actually keeps", () => {
+		const manager = SessionManager.inMemory();
+		const filler = "x".repeat(20_000);
+		for (let turn = 0; turn < 10; turn++) {
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: filler }],
+				timestamp: turn * 2,
+			});
+			manager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: filler }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				stopReason: "stop",
+				usage: {
+					input: 10,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: turn * 2 + 1,
+			});
+		}
+		const branch = manager.getBranch();
+		const model = { provider: "deepseek", id: "v4", contextWindow: 200_000 } as Model;
+		const resolved = resolveModelCompactionSettings(
+			Settings.isolated({ "compaction.retainedPercent": 17 }),
+			model,
+		);
+		expect(resolved.keepRecentTokens).toBe(34_000);
+
+		const preparation = prepareCompaction(branch, resolved, model);
+		const fixed = prepareCompaction(
+			branch,
+			{ ...resolved, keepRecentTokens: 20_000, v2RetainedMessageBudget: 20_000 },
+			model,
+		);
+		if (!preparation || !fixed) throw new Error("expected both preparations to find history to summarize");
+		// Cut points land only on turn boundaries, so the kept tail is the
+		// largest whole-turn suffix under each target: three turns for the 17%
+		// share, two for the fixed default. The target is a budget, not the
+		// guarantee; summary and system-prompt tokens are not part of it.
+		expect(preparation.recentMessages.length).toBeGreaterThan(fixed.recentMessages.length);
+		expect(preparation.recentMessages.slice(-fixed.recentMessages.length)).toEqual(fixed.recentMessages);
+		expect(preparation.firstKeptEntryId).not.toBe(fixed.firstKeptEntryId);
+		expect(preparation.messagesToSummarize.length).toBeGreaterThan(0);
 	});
 });
