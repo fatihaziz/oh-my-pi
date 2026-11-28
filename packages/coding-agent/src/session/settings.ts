@@ -24,6 +24,7 @@ import {
 } from "../tiny/dtype";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
+import { EMPTY_MODEL_TEMPERATURES, validateModelTemperatures } from "./model-temperature";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
@@ -582,6 +583,18 @@ export const cfgTemperature = register({
 			{ value: "1", label: "1", description: "Maximum variety" },
 		],
 	},
+});
+
+/**
+ * Per-model sampling temperature. An exact `provider/model-id` or trailing-`*`
+ * prefix entry overrides the shared `temperature` for every request to that
+ * model; `-1` keeps the provider default even when the shared value is set.
+ */
+export const cfgModelTemperatures = register({
+	id: "modelTemperatures",
+	type: "record",
+	default: EMPTY_MODEL_TEMPERATURES,
+	validate: validateModelTemperatures,
 });
 
 export const cfgTopP = register({

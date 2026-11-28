@@ -415,6 +415,7 @@ import {
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
+	cfgModelTemperatures,
 	cfgPersonality,
 	cfgProviderAppendOnlyContext,
 	cfgProvidersCacheWarming,
@@ -435,6 +436,7 @@ import {
 	cfgTierOpenai,
 	systemPromptTemplatePatterns,
 } from "./session/settings";
+import { applyModelTemperature } from "./session/model-temperature";
 import { cfgInterruptMode } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
 import { cfgSteeringMode } from "./modes/settings";
@@ -5105,8 +5107,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// websocket policy reach the next call without a session recreate.
 		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) => {
 			const kimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
+			const modelStreamOptions = applyModelTemperature(
+				streamOptions,
+				cfgModelTemperatures.get(settings),
+				streamModel,
+			);
 			return settingsAwareStreamFn(streamModel, context, {
-				...streamOptions,
+				...modelStreamOptions,
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
 				kimiApiFormat: streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
 			});
