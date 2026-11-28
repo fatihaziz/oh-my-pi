@@ -19,18 +19,33 @@ import {
 	cfgCompaction,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionRetainedPercent,
 	cfgExtendedContext,
 } from "./context-settings";
 
-/** The compaction policy in force for `model`: the configured policy with its `compaction.modelThresholds` entry applied. */
+/** The compaction policy in force for `model`: the configured policy with its `compaction.modelThresholds` entry and retained-context share applied. */
 export function resolveModelCompactionSettings(
 	scope: ScopeLike,
-	model: { provider: string; id: string } | null | undefined,
+	model: { provider: string; id: string; contextWindow?: number } | null | undefined,
 ): CompactionSettings {
 	const thresholds = cfgCompactionModelThresholdsEnabled.get(scope)
 		? cfgCompactionModelThresholds.get(scope)
 		: undefined;
-	return applyModelCompactionThreshold(cfgCompaction.get(scope), thresholds, model);
+	const configured = applyModelCompactionThreshold(cfgCompaction.get(scope), thresholds, model);
+	return applyRetainedPercent(configured, cfgCompactionRetainedPercent.get(scope), model?.contextWindow);
+}
+
+/** Keep `percent`% of the window verbatim; an unset or out-of-range share, or an unknown window, keeps the configured counts. */
+function applyRetainedPercent(
+	settings: CompactionSettings,
+	percent: number,
+	contextWindow: number | undefined,
+): CompactionSettings {
+	if (!Number.isFinite(percent) || percent <= 0 || percent > 100 || !contextWindow || contextWindow <= 0) {
+		return settings;
+	}
+	const tokens = Math.max(1, Math.min(Math.round(contextWindow), Math.round((contextWindow * percent) / 100)));
+	return { ...settings, keepRecentTokens: tokens, v2RetainedMessageBudget: tokens };
 }
 
 /** Where auto-compaction triggers for `model` and which setting decides it, for the model hub preview. */
@@ -235,12 +250,12 @@ export function previewModelCompactionPoint(
  */
 export type ModelCompactionPointUpdate =
 	| {
-			kind: "saved";
-			entry: number | string | undefined;
-			described: string;
-			trigger: ModelCompactionTrigger | undefined;
-			summary: string | undefined;
-	  }
+		kind: "saved";
+		entry: number | string | undefined;
+		described: string;
+		trigger: ModelCompactionTrigger | undefined;
+		summary: string | undefined;
+	}
 	| { kind: "confirm"; message: string; extendedWindow: number; premiumFrom?: number };
 
 /**

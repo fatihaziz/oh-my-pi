@@ -321,6 +321,19 @@ export const cfgCompactionKeepRecentTokens = register({
 	default: 20000,
 });
 
+/**
+ * Retained-context share of the active model's context window. When set in
+ * (0, 100], `resolveModelCompactionSettings` keeps that percent of the window
+ * verbatim instead of the fixed {@link cfgCompactionKeepRecentTokens} count,
+ * applying the same count to `v2RetainedMessageBudget`.
+ * `compaction.modelThresholds` still decides where compaction triggers.
+ */
+export const cfgCompactionRetainedPercent = register({
+	id: "compaction.retainedPercent",
+	type: "number",
+	default: -1,
+});
+
 export const cfgCompactionAutoContinue = register({ id: "compaction.autoContinue", type: "boolean", default: true });
 
 export const cfgCompactionRemoteEndpoint = register({

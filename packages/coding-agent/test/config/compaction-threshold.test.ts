@@ -368,3 +368,45 @@ describe("compaction.modelThresholds", () => {
 		});
 	});
 });
+
+describe("compaction.retainedPercent", () => {
+	it("keeps the configured share of each model's window instead of a fixed count", () => {
+		const settings = Settings.isolated({
+			"compaction.retainedPercent": 17,
+			"compaction.keepRecentTokens": 170000,
+			"compaction.v2RetainedMessageBudget": 170000,
+		});
+		expect(
+			resolveModelCompactionSettings(settings, { provider: "deepseek", id: "v4", contextWindow: 1_000_000 }),
+		).toMatchObject({ keepRecentTokens: 170_000, v2RetainedMessageBudget: 170_000 });
+		expect(
+			resolveModelCompactionSettings(settings, { provider: "tencent", id: "hy4", contextWindow: 1_048_576 }),
+		).toMatchObject({ keepRecentTokens: 178_258, v2RetainedMessageBudget: 178_258 });
+		expect(
+			resolveModelCompactionSettings(settings, {
+				provider: "openai-codex",
+				id: "gpt-6.2-sol",
+				contextWindow: 922_000,
+			}),
+		).toMatchObject({ keepRecentTokens: 156_740, v2RetainedMessageBudget: 156_740 });
+	});
+
+	it("leaves the fixed counts alone when the share is unset, out of range, or the window is unknown", () => {
+		const configured = {
+			"compaction.keepRecentTokens": 125_829,
+			"compaction.v2RetainedMessageBudget": 125_829,
+		};
+		const model = { provider: "deepseek", id: "v4", contextWindow: 1_000_000 };
+		for (const percent of [-1, 0, 101]) {
+			const settings = Settings.isolated({ ...configured, "compaction.retainedPercent": percent });
+			expect(resolveModelCompactionSettings(settings, model)).toMatchObject({ keepRecentTokens: 125_829 });
+		}
+		expect(resolveModelCompactionSettings(Settings.isolated(configured), model)).toMatchObject({
+			keepRecentTokens: 125_829,
+		});
+		const shareOnly = Settings.isolated({ ...configured, "compaction.retainedPercent": 17 });
+		expect(resolveModelCompactionSettings(shareOnly, { provider: "deepseek", id: "v4" })).toMatchObject({
+			keepRecentTokens: 125_829,
+		});
+	});
+});
