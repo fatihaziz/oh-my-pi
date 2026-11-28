@@ -6,9 +6,12 @@ import { validateToolCall } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	AUTO_COMPACTION_NOTE_MARKER,
+	buildCompactionNote,
 	CONTEXT_NOTES_ENTRY_TYPE,
 	getContextNotes,
 	MAX_CONTEXT_NOTES_BYTES,
+	mergeCompactionNote,
 } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import type { ContextNotesEntry } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import type { CustomEntry, ResetBoundaryEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -225,5 +228,40 @@ describe("experimental context notes", () => {
 		} finally {
 			ensureSpy.mockRestore();
 		}
+	});
+});
+
+describe("compaction notebook notes", () => {
+	it("replaces the auto section in place and preserves manual notes", () => {
+		const first = mergeCompactionNote(
+			"Manual note",
+			buildCompactionNote("## Progress\n### Done\n- a", 1000, new Date("2026-11-28T00:00:00.000Z")),
+		);
+		if (first === undefined) throw new Error("expected a merged notebook");
+		expect(first).toContain("Manual note");
+		expect(first).toContain("## Progress");
+		const second = mergeCompactionNote(
+			first,
+			buildCompactionNote("## Next Steps\n1. b", 2000, new Date("2026-11-28T01:00:00.000Z")),
+		);
+		if (second === undefined) throw new Error("expected a merged notebook");
+		expect(second).toContain("Manual note");
+		expect(second).toContain("## Next Steps");
+		expect(second).not.toContain("## Progress");
+		expect(second.split(AUTO_COMPACTION_NOTE_MARKER)).toHaveLength(2);
+	});
+
+	it("keeps the notebook within the byte limit and never shrinks manual notes", () => {
+		const full = "m".repeat(MAX_CONTEXT_NOTES_BYTES - 8);
+		expect(mergeCompactionNote(full, buildCompactionNote("summary", 1))).toBeUndefined();
+		const merged = mergeCompactionNote("manual", buildCompactionNote("y".repeat(MAX_CONTEXT_NOTES_BYTES), 1));
+		if (merged === undefined) throw new Error("expected a merged notebook");
+		expect(Buffer.byteLength(merged, "utf8")).toBeLessThanOrEqual(MAX_CONTEXT_NOTES_BYTES);
+		expect(merged).toContain("manual");
+	});
+
+	it("writes no note for an empty summary", () => {
+		expect(buildCompactionNote("   ", 1)).toBe("");
+		expect(mergeCompactionNote("manual", "")).toBeUndefined();
 	});
 });

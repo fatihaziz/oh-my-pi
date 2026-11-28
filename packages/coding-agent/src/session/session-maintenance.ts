@@ -140,6 +140,13 @@ import type { SessionProviderBoundary } from "./session-provider-boundary";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
+import {
+	buildCompactionNote,
+	CONTEXT_NOTES_ENTRY_TYPE,
+	type ContextNotesEntry,
+	getContextNotes,
+	mergeCompactionNote,
+} from "./context-notes";
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
 
@@ -3078,6 +3085,16 @@ export class SessionMaintenance {
 						: this.#projectCompactedContextTokens(args),
 			},
 		);
+		// Keep the branch notebook in step with the compaction: the summary's
+		// Done / In Progress / Next structure is also written as the notebook's
+		// auto section, so a later window starts from an explicit note even when
+		// the compaction message is far behind.
+		if (
+			args.method !== "snapcompact" &&
+			!(isRecord(args.details) && args.details.kind === "experimental-context-rollover")
+		) {
+			this.#appendCompactionNote(args.summary, args.tokensBefore);
+		}
 		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
@@ -3116,6 +3133,16 @@ export class SessionMaintenance {
 			}
 		}
 		return savedCompactionEntry;
+	}
+
+	#appendCompactionNote(summary: string, tokensBefore: number): void {
+		if (!this.#usesExperimentalContextManagement()) return;
+		const manager = this.#host.sessionManager;
+		const current = getContextNotes(manager.getBranch())?.text ?? "";
+		const merged = mergeCompactionNote(current, buildCompactionNote(summary, tokensBefore));
+		if (merged === undefined || merged === current) return;
+		const data: ContextNotesEntry = { version: 1, text: merged };
+		manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, data);
 	}
 
 	/**

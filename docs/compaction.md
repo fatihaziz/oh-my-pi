@@ -183,6 +183,13 @@ Explicit compaction modes and focused instructions retain their existing behavio
   visible revision is injected into model context, including after resume or fork.
   A context reset clears the visible notebook. Each replacement is limited to
   **16,384 UTF-8 bytes**; oversized writes fail without replacing the notes.
+
+Every committed compaction (except the notebook rollover itself and
+snapcompact) also writes the compaction summary into the notebook's auto
+section, replacing the previous one. Notebook text written through
+`context_notes` is preserved; the auto section is trimmed to the 16 KiB limit,
+and the write is skipped when the remaining space is too small rather than
+shrinking the rest of the notebook.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
   retains complete recent tool-call/result units and the notebook without calling
   a summarization model. Near the automatic threshold, the model receives a
