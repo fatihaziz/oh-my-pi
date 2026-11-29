@@ -1,8 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	TextContent,
+	ThinkingContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withThinkingLoopGuard } from "@oh-my-pi/pi-ai/utils/thinking-loop";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -57,6 +66,29 @@ function chunkedThinkingLoopStream(model: Model<Api>, options?: SimpleStreamOpti
 	return withThinkingLoopGuard(model, options, () => inner);
 }
 
+function successStream(model: Model<Api>, text = "Recovered after retry."): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const textContent: TextContent = { type: "text", text };
+		const partial: AssistantMessage = {
+			role: "assistant",
+			content: [textContent],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: emptyUsage(),
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial });
+		stream.push({ type: "text_start", contentIndex: 0, partial });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
+		stream.push({ type: "text_end", contentIndex: 0, content: text, partial });
+		stream.push({ type: "done", reason: "stop", message: partial });
+	});
+	return stream;
+}
+
 function errorIdOnlyThinkingLoopStream(model: Model<Api>): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
@@ -85,6 +117,7 @@ describe("AgentSession thinking-loop retry", () => {
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
+		authStorage.keys.setRuntime("openai", "openai-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -219,5 +252,73 @@ describe("AgentSession thinking-loop retry", () => {
 		expect(assistants[0].stopReason).toBe("error");
 		expect(assistants[0].content).toEqual([]);
 		expect(assistants[0].errorMessage).toBe("loop guard stopped repeated reasoning");
+	});
+
+	it("escalates a thinking loop to another model and returns with a summary", async () => {
+		const primary = getBundledModel("openrouter", "tencent/hy4-flash");
+		const escalation = getBundledModel("openai", "gpt-4o-mini");
+		if (!primary || !escalation) throw new Error("Expected bundled test models to exist");
+		const primarySelector = `${primary.provider}/${primary.id}`;
+		const escalationSelector = `${escalation.provider}/${escalation.id}`;
+		const calls: string[] = [];
+		const contexts: Context[] = [];
+		let primaryCalls = 0;
+		const agent = new Agent({
+			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
+			initialState: {
+				model: primary,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options?: SimpleStreamOptions) => {
+				calls.push(`${requestedModel.provider}/${requestedModel.id}`);
+				contexts.push(context);
+				if (requestedModel.id === primary.id) {
+					primaryCalls++;
+					return primaryCalls === 1
+						? errorIdOnlyThinkingLoopStream(requestedModel)
+						: successStream(requestedModel, "Continued on the primary.");
+				}
+				return successStream(requestedModel, "Escalated result.");
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.baseDelayMs": 0,
+			"retry.maxDelayMs": 5_000,
+			"retry.maxRetries": 1,
+			"retry.modelFallback": false,
+			"retry.escalationModels": [escalationSelector],
+			"retry.escalationTurns": 1,
+			"model.loopGuard.enabled": true,
+			"todo.enabled": false,
+		});
+		settings.setModelRole("default", primarySelector);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		mockSchedulerWaitWithClock();
+
+		await session.prompt("Trigger thinking loop once");
+		await session.waitForIdle();
+
+		expect(calls).toEqual([primarySelector, escalationSelector]);
+		expect(session.model?.id).toBe(escalation.id);
+
+		await session.prompt("Continue after escalation");
+		await session.waitForIdle();
+
+		expect(calls).toEqual([primarySelector, escalationSelector, primarySelector]);
+		expect(session.model?.id).toBe(primary.id);
+		// Custom messages are converted to `developer` role before the provider
+		// call (convertMessageToLlm), so assert on the delivered wire text.
+		const delivered = JSON.stringify(contexts[2].messages);
+		expect(delivered).toContain("Escalated result.");
+		expect(delivered).toContain("thinking loop");
 	});
 });

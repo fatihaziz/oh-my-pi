@@ -17,6 +17,8 @@ export function describeFallbackCause(cause: RetryFallbackCause): string | undef
 			return `Request failed: ${cause.reason ?? "provider returned an error without details"}`;
 		case "agent-loop":
 			return `Turn stopped: ${cause.reason ?? "the agent loop gave no details"}`;
+		case "thinking-loop":
+			return `Thinking loop detected: ${cause.reason ?? "the model repeated itself"}`;
 		default:
 			return cause.reason;
 	}

@@ -1014,6 +1014,31 @@ export const cfgRetryFallbackRevertPolicy = register({
 	},
 });
 
+export const cfgRetryEscalationModels = register({
+	id: "retry.escalationModels",
+	type: "array",
+	default: [],
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Thinking-Loop Escalation Models",
+		description:
+			"Ordered model selectors to try when a thinking loop is detected. The first eligible model runs the next turn(s), then the session returns to the original model with a summary.",
+	},
+});
+
+export const cfgRetryEscalationTurns = register({
+	id: "retry.escalationTurns",
+	type: "number",
+	default: 1,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Thinking-Loop Escalation Turns",
+		description: "Number of turns to run on the escalation model before returning to the original model (1-2).",
+	},
+});
+
 /** Retry/backoff and usage-aware fallback policy (`retry.*` except fallback chains/revert policy). */
 export const cfgRetry = combine({
 	enabled: cfgRetryEnabled,

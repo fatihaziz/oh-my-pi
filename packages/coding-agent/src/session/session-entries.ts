@@ -229,8 +229,9 @@ export interface ModelFallbackCause {
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `thinking-loop`: the loop guard detected a repeated stream and escalated the request.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential";
+	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential" | "thinking-loop";
 	/** The failed turn's error, or the usage or credential condition. */
 	reason?: string;
 }

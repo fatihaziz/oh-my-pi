@@ -66,6 +66,15 @@ export interface ActiveRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+	/**
+	 * Set when the fallback was entered to break a thinking loop. The session
+	 * returns to the original model after `remainingTurns` served turns and
+	 * feeds the escalation result back as a hidden summary.
+	 */
+	escalation?: {
+		remainingTurns: number;
+		summaryPending: boolean;
+	};
 }
 
 /** Model a session's produced work is attributed to. */

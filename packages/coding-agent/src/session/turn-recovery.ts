@@ -100,6 +100,8 @@ import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryEscalationModels,
+	cfgRetryEscalationTurns,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
@@ -2716,15 +2718,25 @@ export class TurnRecovery {
 	}
 
 	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		if (!this.#activeRetryFallback) return false;
-		if (this.#activeRetryFallback.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		const active = this.#activeRetryFallback;
+		if (!active) return false;
+		const escalation = active.escalation;
+		if (escalation) {
+			if (!active.served) return false;
+			if (escalation.remainingTurns > 1) {
+				escalation.remainingTurns--;
+				return false;
+			}
+		} else {
+			if (active.pinned) return false;
+			if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		}
 
 		const {
 			originalSelector: originalSelectorRaw,
 			originalThinkingLevel,
 			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
+		} = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
@@ -2764,6 +2776,8 @@ export class TurnRecovery {
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
 		const previousEditMode = this.#host.resolveActiveEditMode();
+		const escalationModel = escalation ? this.#host.model() : undefined;
+		const escalationSummary = escalation?.summaryPending ? this.#lastAssistantText() : undefined;
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
@@ -2776,7 +2790,39 @@ export class TurnRecovery {
 		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
 		// while on the fallback rendered the fallback's policy, which the primary must not keep.
 		await this.#host.syncAfterModelChange(previousEditMode);
+		if (escalationSummary && escalationModel) {
+			const content = `The previous turn ran on ${formatModelStringWithRouting(escalationModel)} to break a thinking loop. Its result:\n\n${escalationSummary.slice(0, 4000)}`;
+			this.#host.agent.appendMessage({
+				role: "custom",
+				customType: "escalation-summary",
+				content,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			this.#host.sessionManager.appendCustomMessageEntry(
+				"escalation-summary",
+				content,
+				false,
+				undefined,
+				"agent",
+			);
+		}
 		return true;
+	}
+
+	/** The last settled assistant text, used as the escalation summary. */
+	#lastAssistantText(): string | undefined {
+		const message = this.#host.agent.state.messages.findLast(
+			(candidate): candidate is AssistantMessage => candidate.role === "assistant",
+		);
+		if (!message || message.stopReason !== "stop") return undefined;
+		const text = message.content
+			.filter((part): part is { type: "text"; text: string } => part.type === "text")
+			.map(part => part.text)
+			.join("\n")
+			.trim();
+		return text || undefined;
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
@@ -2786,6 +2832,48 @@ export class TurnRecovery {
 		// can never shadow a longer retry signal carried in the same message.
 		const model = this.#host.model();
 		return extractProviderRetryHint(model?.provider, errorMessage, model?.baseUrl);
+	}
+
+	/**
+	 * On a detected thinking loop, move the current request to the first
+	 * configured escalation model that can serve it. The switch is temporary:
+	 * {@link #maybeRestoreRetryFallbackPrimary} returns to the original model
+	 * after `retry.escalationTurns` served turns and feeds the escalation result
+	 * back as a hidden summary.
+	 */
+	async #tryThinkingLoopEscalation(currentSelector: string, message: AssistantMessage): Promise<boolean> {
+		const configured = cfgRetryEscalationModels.get(this.#host.settings);
+		if (!Array.isArray(configured) || configured.length === 0) return false;
+		const currentModel = this.#host.model();
+		if (!currentModel) return false;
+		const turns = Math.min(2, Math.max(1, Math.floor(cfgRetryEscalationTurns.get(this.#host.settings))));
+		const ceiling = this.#host.thinkingLevelCeiling();
+		for (const raw of configured) {
+			if (typeof raw !== "string") continue;
+			const selector = parseRetryFallbackSelector(raw, this.#host.modelRegistry);
+			if (!selector) continue;
+			const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+			const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+			if (!candidate || routedModelsAreEqual(candidate, currentModel)) continue;
+			if (!this.#host.modelRegistry.hasConfiguredAuth(candidate)) continue;
+			if (cfgOffline.get(this.#host.settings) && candidate.provider !== currentModel.provider) continue;
+			if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
+			if (!this.#host.contextFitsModel(candidate)) continue;
+			try {
+				const switched = await this.applyRetryFallbackCandidate("escalation", selector, currentSelector, {
+					cause: { trigger: "thinking-loop", reason: message.errorMessage },
+					pinFallback: false,
+				});
+				if (!switched) continue;
+				if (this.#activeRetryFallback) {
+					this.#activeRetryFallback.escalation = { remainingTurns: turns, summaryPending: true };
+				}
+				return true;
+			} catch (error) {
+				logger.warn("thinking-loop escalation candidate failed", { error: String(error) });
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -3091,11 +3179,20 @@ export class TurnRecovery {
 		// #8760). Close the saga on the first detection so the caller can compact
 		// and continue with a different approach.
 		if (AIError.is(id, AIError.Flag.ThinkingLoop)) {
-			await this.#closeRetrySaga(
-				{ success: false, attempt: this.#retryAttempt, finalError: "Thinking loop detected" },
-				{ terminalTurn: message },
-			);
-			return false;
+			if (currentSelector && (await this.#tryThinkingLoopEscalation(currentSelector, message))) {
+				// The escalation model is now active. Fall through to the shared
+				// retry tail so a continuation is actually scheduled on it; an
+				// early `return true` would claim a retry without ever starting
+				// one, leaving the in-flight prompt waiting forever.
+				switchedModel = true;
+				delayMs = 0;
+			} else {
+				await this.#closeRetrySaga(
+					{ success: false, attempt: this.#retryAttempt, finalError: "Thinking loop detected" },
+					{ terminalTurn: message },
+				);
+				return false;
+			}
 		}
 		// A Codex steering rejection answers our own `response.steer`, not the
 		// model's health, and the provider already stopped steering the session:
