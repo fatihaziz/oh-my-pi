@@ -41,7 +41,6 @@ import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
-import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
@@ -99,7 +98,6 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
-	cfgModelLoopGuardEnabled,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
@@ -108,7 +106,6 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
-const THINKING_LOOP_REDIRECT_TYPE = "thinking-loop-redirect";
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
 // while the client aborted at 4s, dropping the verdict and skipping the nudge).
@@ -3087,14 +3084,19 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
-		// A thinking-loop abort is not a provider failure — it is the loop guard
-		// asking for a same-model resample, paired with a hidden
-		// `thinking-loop-redirect` notice that only makes sense on the model that
-		// looped. Walking `fallbackChains` (or parking the selector on a cooldown)
-		// would swap a healthy planning turn to another family based on chain
-		// contents, not model health (issue #8760). Keep it on the same model; the
-		// retry budget still bounds a genuinely stuck stream.
-		const thinkingLoop = AIError.is(id, AIError.Flag.ThinkingLoop);
+		// A thinking-loop abort is terminal. The loop guard already detected a
+		// stalled stream; re-sampling the same context burns the retry budget and
+		// reproduces the loop, and a fallback would swap a healthy planning turn
+		// to another family based on chain contents, not model health (issue
+		// #8760). Close the saga on the first detection so the caller can compact
+		// and continue with a different approach.
+		if (AIError.is(id, AIError.Flag.ThinkingLoop)) {
+			await this.#closeRetrySaga(
+				{ success: false, attempt: this.#retryAttempt, finalError: "Thinking loop detected" },
+				{ terminalTurn: message },
+			);
+			return false;
+		}
 		// A Codex steering rejection answers our own `response.steer`, not the
 		// model's health, and the provider already stopped steering the session:
 		// replay on the same model while same-model retries remain. Once the
@@ -3226,7 +3228,6 @@ export class TurnRecovery {
 				retrySettings.modelFallback &&
 				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
 				!staleUsageLimit &&
-				!thinkingLoop &&
 				!sameModelSteerReplay &&
 				(!waitForSiblingCredential || billingCap) &&
 				!refusalWalkRepeats &&
@@ -3405,7 +3406,6 @@ export class TurnRecovery {
 		// A thinking/response loop retried into identical context loops again. Inject a
 		// hidden redirect so the retried turn sees a directive to break the repeated
 		// pattern instead of re-sampling the same stalled reasoning.
-		this.#maybeInjectThinkingLoopRedirect(id);
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
@@ -3520,34 +3520,6 @@ export class TurnRecovery {
 		);
 	}
 
-	/**
-	 * Inject a hidden redirect notice when a thinking/response loop is being retried, so
-	 * the retried turn carries an instruction to break the repeated pattern instead of
-	 * re-sampling the same stalled context. Injected on every {@link AIError.Flag.ThinkingLoop}
-	 * retry (the failed assistant is dropped each attempt, so the notice does not accumulate
-	 * unboundedly). No-op unless `id` carries the ThinkingLoop flag and the loop guard is
-	 * enabled. The notice is generic on purpose — the detector's detail can quote raw model
-	 * text, which must not be interpolated into a higher-priority developer message.
-	 */
-	#maybeInjectThinkingLoopRedirect(id: number): void {
-		if (!AIError.is(id, AIError.Flag.ThinkingLoop)) return;
-		if (cfgModelLoopGuardEnabled.get(this.#host.settings) !== true) return;
-		this.#host.agent.appendMessage({
-			role: "custom",
-			customType: THINKING_LOOP_REDIRECT_TYPE,
-			content: thinkingLoopRedirectTemplate,
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		this.#host.sessionManager.appendCustomMessageEntry(
-			THINKING_LOOP_REDIRECT_TYPE,
-			thinkingLoopRedirectTemplate,
-			false,
-			undefined,
-			"agent",
-		);
-	}
 	#maybeInjectMalformedFunctionCallRedirect(
 		id: number,
 		maxRetries: number,

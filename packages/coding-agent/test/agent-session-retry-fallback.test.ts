@@ -9613,11 +9613,11 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	// A thinking-loop abort is a same-model resample signal (the guard pairs it
-	// with a `thinking-loop-redirect` notice), not a provider failure. It must
-	// not walk `retry.fallbackChains` or park the current selector on a cooldown,
-	// or a healthy planning turn gets replaced by another family (issue #8760).
-	it("retries the same model on a thinking-loop error instead of switching via fallback", async () => {
+	// A thinking-loop abort is terminal: the loop guard already detected a
+	// stalled stream. It must not retry the same model, walk
+	// `retry.fallbackChains`, or park the current selector on a cooldown, or a
+	// healthy planning turn gets replaced by another family (issue #8760).
+	it("stops on a thinking-loop error instead of retrying or switching", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -9632,9 +9632,7 @@ describe("AgentSession retry fallback", () => {
 			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: model => {
 				requestedModels.push(`${model.provider}/${model.id}`);
-				return requestedModels.length === 1
-					? thinkingLoopErrorStream(model)
-					: recoveredTextStream(model, "Recovered on the same model.");
+				return thinkingLoopErrorStream(model);
 			},
 		});
 
@@ -9657,28 +9655,36 @@ describe("AgentSession retry fallback", () => {
 
 		const fallbackAppliedEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
 		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
 		session.subscribe(event => {
 			if (event.type === "retry_fallback_applied") fallbackAppliedEvents.push(event);
 			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
 		});
 		mockSchedulerWaitWithClock();
 
 		await session.prompt("Plan the ticket, then act");
 		await session.waitForIdle();
 
-		// The fallback chain lists a different family, but the thinking-loop abort
-		// re-samples the SAME model: no chain consult, no model switch.
-		expect(requestedModels).toEqual([primarySelector, primarySelector]);
+		// The loop guard's abort is terminal: one request, no retry, no fallback.
+		expect(requestedModels).toEqual([primarySelector]);
 		expect(session.model?.provider).toBe(primaryModel.provider);
 		expect(session.model?.id).toBe(primaryModel.id);
 		expect(fallbackAppliedEvents).toHaveLength(0);
-		// The abort is a thinking-loop, and the retry stayed on the same model.
-		expect(retryStartEvents).toHaveLength(1);
-		expect(AIError.is(retryStartEvents[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+		expect(retryStartEvents).toHaveLength(0);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 1,
+			finalError: "Thinking loop detected",
+		});
 		// The selector must not be parked on a fallback cooldown by the abort.
 		expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(false);
 		const finalAssistant = getLastAssistantMessage(session);
-		expect(finalAssistant.content).toEqual([{ type: "text", text: "Recovered on the same model." }]);
+		expect(finalAssistant.stopReason).toBe("error");
+		expect(finalAssistant.content).toEqual([]);
+		expect(finalAssistant.errorMessage).toContain("Thinking loop detected");
 	});
 
 	it("does not reset the retry budget for a chain entry that resolves to the failing model", async () => {
